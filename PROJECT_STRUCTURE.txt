@@ -8,6 +8,7 @@ public/
       3f_human/
       3f_sym120/
 src/
+  main.ts
   transport/
     types.ts
     webSerial.ts
