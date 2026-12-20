@@ -41,6 +41,8 @@ interface LinkNode {
   frame: FrameName;
   index: number;
   unregister: (() => void) | null;
+  /** True while `content` is an STL-backed group (so a later miss can restore the procedural primitive). */
+  usingStl: boolean;
 }
 
 interface FingerRig {
@@ -81,6 +83,7 @@ export class HandRig {
   private palmContent = new Group();
   private readonly palmMaterial: MeshStandardMaterial;
   private palmUnregister: (() => void) | null = null;
+  private palmUsingStl = false;
   private readonly fingers = new Map<number, FingerRig>();
   private readonly materials: MeshStandardMaterial[] = [];
   private readonly lines: Line[] = [];
@@ -109,16 +112,32 @@ export class HandRig {
 
   private buildPalm(profile: HandProfile): void {
     const dims = profile.palm.fallbackDimensionsMm;
-    const prim = buildProceduralPalm(dims, this.palmMaterial, this.edgeMaterial);
-    prim.position.set(0, 0, dims[2] / 2);
-    this.setPalmContent(prim);
-    if (this.loader && profile.palm.mesh) {
+    const makeFallbackPalm = (): Group => {
+      const prim = buildProceduralPalm(dims, this.palmMaterial, this.edgeMaterial);
+      prim.position.set(0, 0, dims[2] / 2);
+      return prim;
+    };
+    // visuals.palm takes precedence; palm.mesh / palm.meshAlignXyzRpy remain the fallback source.
+    const palmMesh = profile.visuals.palm?.mesh ?? profile.palm.mesh;
+    const palmAlign = profile.visuals.palm?.meshAlignXyzRpy ?? profile.palm.meshAlignXyzRpy;
+    this.setPalmContent(makeFallbackPalm());
+    this.palmUsingStl = false;
+    if (this.loader && palmMesh) {
       this.palmUnregister = this.loader.registerSlot({
-        meshPath: profile.palm.mesh,
-        meshAlignXyzRpy: profile.palm.meshAlignXyzRpy,
+        meshPath: palmMesh,
+        meshAlignXyzRpy: palmAlign,
         material: this.palmMaterial,
         edgeMaterial: this.edgeMaterial,
-        onLoaded: (g) => this.setPalmContent(g),
+        onLoaded: (g) => {
+          this.setPalmContent(g);
+          this.palmUsingStl = true;
+        },
+        onMiss: () => {
+          if (this.palmUsingStl) {
+            this.setPalmContent(makeFallbackPalm());
+            this.palmUsingStl = false;
+          }
+        },
       });
     }
   }
@@ -147,19 +166,29 @@ export class HandRig {
       const holder = new Group();
       holder.matrixAutoUpdate = false;
       const visual: LinkVisual | undefined = profile.visuals.fingers[finger.nodeId]?.[name];
-      const content = buildProceduralLink(
-        {
-          hubAxis: axes[name],
-          endMm: ends[name],
-          radiusMm: visual?.fallbackRadiusMm ?? DEFAULT_RADIUS[name],
-          tip: name === 'distal',
-        },
-        material,
-        this.edgeMaterial,
-      );
+      const makeFallbackLink = (): Group =>
+        buildProceduralLink(
+          {
+            hubAxis: axes[name],
+            endMm: ends[name],
+            radiusMm: visual?.fallbackRadiusMm ?? DEFAULT_RADIUS[name],
+            tip: name === 'distal',
+          },
+          material,
+          this.edgeMaterial,
+        );
+      const content = makeFallbackLink();
       holder.add(content);
       this.root.add(holder);
-      const node: LinkNode = { holder, content, material, frame: LINK_FRAME[name], index, unregister: null };
+      const node: LinkNode = {
+        holder,
+        content,
+        material,
+        frame: LINK_FRAME[name],
+        index,
+        unregister: null,
+        usingStl: false,
+      };
       if (this.loader && visual?.mesh) {
         node.unregister = this.loader.registerSlot({
           meshPath: visual.mesh,
@@ -171,6 +200,16 @@ export class HandRig {
             disposeObject(node.content);
             node.content = g;
             node.holder.add(g);
+            node.usingStl = true;
+          },
+          onMiss: () => {
+            if (!node.usingStl) return;
+            const prim = makeFallbackLink();
+            node.holder.remove(node.content);
+            disposeObject(node.content);
+            node.content = prim;
+            node.holder.add(prim);
+            node.usingStl = false;
           },
         });
       }

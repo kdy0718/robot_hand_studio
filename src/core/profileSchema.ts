@@ -4,7 +4,7 @@
 
 import type { LinkageConfig } from './linkage';
 import { MAX_NODE_ID, MIN_NODE_ID } from '../protocol/types';
-import { resolveAssetUrl } from './assetUrl';
+import { resolveAssetUrl, validateRelativeAssetPath } from './assetUrl';
 
 export type DipCouplingConfig = LinkageConfig;
 
@@ -140,7 +140,13 @@ function str(v: unknown, path: string): string {
 
 function tuple(v: unknown, len: number, path: string): number[] {
   if (!Array.isArray(v) || v.length !== len) fail(path, `must be an array of ${len} numbers`);
-  return v.map((x, i) => num(x, `${path}[${i}]`));
+  const out: number[] = [];
+  for (let i = 0; i < len; i++) {
+    // Sparse array holes are skipped by map(); reject them explicitly.
+    if (!(i in v)) fail(`${path}[${i}]`, 'must be a finite number');
+    out.push(num(v[i], `${path}[${i}]`));
+  }
+  return out;
 }
 
 function vec3(v: unknown, path: string): Vec3 {
@@ -163,9 +169,15 @@ function signOf(v: unknown, path: string): 1 | -1 {
 
 function meshPath(v: unknown, path: string): string {
   const s = str(v, path);
-  if (s.includes(':') || s.split(/[\\/]/).includes('..')) {
-    fail(path, "must be a relative path under assets/ (no scheme, no '..')");
+  let ok = !s.trim().startsWith('/');
+  if (ok) {
+    try {
+      validateRelativeAssetPath(s);
+    } catch {
+      ok = false;
+    }
   }
+  if (!ok) fail(path, "must be a relative path under assets/ (no scheme, query, fragment, or '..')");
   return s;
 }
 
@@ -220,6 +232,14 @@ function parseNodeId(v: unknown, path: string): number {
     fail(path, `must be an integer ${MIN_NODE_ID}..${MAX_NODE_ID}`);
   }
   return n;
+}
+
+/** Map keys must be canonical decimal integers so "01" or " 1" cannot alias "1". */
+function parseNodeKey(key: string, path: string): number {
+  if (!/^[1-9]\d*$/.test(key)) {
+    fail(path, `nodeId key must be a canonical integer ${MIN_NODE_ID}..${MAX_NODE_ID}`);
+  }
+  return parseNodeId(Number(key), path);
 }
 
 function parseFinger(v: unknown, path: string): FingerDef {
@@ -281,7 +301,7 @@ function parseVisuals(v: unknown, nodeIds: Set<number>): ProfileVisuals {
   if (v.fingers !== undefined) {
     if (!isRecord(v.fingers)) fail('visuals.fingers', 'must be an object');
     for (const [key, links] of Object.entries(v.fingers)) {
-      const id = parseNodeId(Number(key), `visuals.fingers.${key}`);
+      const id = parseNodeKey(key, `visuals.fingers.${key}`);
       if (!nodeIds.has(id)) fail(`visuals.fingers.${key}`, 'references an unknown nodeId');
       if (!isRecord(links)) fail(`visuals.fingers.${key}`, 'must be an object');
       const parsed: Partial<Record<FingerLinkName, LinkVisual>> = {};
@@ -311,7 +331,7 @@ function parsePresets(v: unknown, fingers: Map<number, FingerDef>): PosePreset[]
     const targets: PoseTargets = {};
     for (const [key, t] of Object.entries(p.targets)) {
       const tp = `${path}.targets.${key}`;
-      const nodeId = parseNodeId(Number(key), tp);
+      const nodeId = parseNodeKey(key, tp);
       const finger = fingers.get(nodeId);
       if (!finger) fail(tp, 'references an unknown nodeId');
       if (!isRecord(t)) fail(tp, 'must be an object');
@@ -322,7 +342,13 @@ function parsePresets(v: unknown, fingers: Map<number, FingerDef>): PosePreset[]
         fail(`${tp}.sg90`, 'outside the finger sg90 range');
       }
       if (mcp < FLEX_MIN_DEG || mcp > FLEX_MAX_DEG) fail(`${tp}.mcp`, 'must be within 0..115');
+      if (mcp < finger.joints.mcp.minDeg || mcp > finger.joints.mcp.maxDeg) {
+        fail(`${tp}.mcp`, 'outside the finger mcp range');
+      }
       if (pip < FLEX_MIN_DEG || pip > FLEX_MAX_DEG) fail(`${tp}.pip`, 'must be within 0..115');
+      if (pip < finger.joints.pip.minDeg || pip > finger.joints.pip.maxDeg) {
+        fail(`${tp}.pip`, 'outside the finger pip range');
+      }
       targets[nodeId] = { sg90, mcp, pip };
     }
     return { id, name: str(p.name, `${path}.name`), targets };

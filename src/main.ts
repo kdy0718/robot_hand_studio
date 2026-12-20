@@ -4,6 +4,7 @@
 import './style.css';
 import { GraspWorkerClient, AnalysisCancelledError } from './analysis/graspWorkerClient';
 import type { InterferenceResult, TestObject, WorkspaceResult } from './analysis/graspAnalyzer';
+import type { GraspTask, GraspTaskResult } from './analysis/graspTasks';
 import { VisualInterpolator } from './core/interpolator';
 import { PoseEngine } from './core/poseEngine';
 import { loadProfileByPath, type HandProfile } from './core/profileSchema';
@@ -64,6 +65,7 @@ let workspace: WorkspaceResult | null = null;
 let interference: InterferenceResult | null = null;
 let loadToken = 0;
 let analysisToken = 0;
+let graspToken = 0;
 
 function setStatus(text: string, isError = false): void {
   statusLine.textContent = text;
@@ -96,39 +98,62 @@ function refreshOverlays(): void {
   viewer.setTestObject(isOn(toggles.object) ? TEST_OBJECT : null);
 }
 
+/**
+ * Runs one analysis task. If the worker failed to start asynchronously (the client then switched itself to
+ * direct mode and rejected the in-flight request), retry the same task once in direct mode instead of dropping it.
+ */
+async function runTask(task: GraspTask): Promise<GraspTaskResult> {
+  const startedOnWorker = analysis.isUsingWorker;
+  try {
+    return await analysis.run(task);
+  } catch (err) {
+    if (!(err instanceof AnalysisCancelledError) && startedOnWorker && !analysis.isUsingWorker) {
+      return analysis.run(task);
+    }
+    throw err;
+  }
+}
+
 /** Layout Lab metrics: computed in the worker on the loaded (immutable, read-only) profile. */
 async function runAnalysis(p: HandProfile): Promise<void> {
+  const lToken = loadToken;
   const token = ++analysisToken;
+  ++graspToken;
+  const stale = (): boolean => token !== analysisToken || lToken !== loadToken;
   setMetric('m-j', '...');
   setMetric('m-overlap', '...');
   setMetric('m-interf', '...');
   setMetric('m-grasp', '-');
   try {
-    const interf = await analysis.run({ kind: 'interference', profile: p });
-    if (token !== analysisToken || interf.kind !== 'interference') return;
+    const interf = await runTask({ kind: 'interference', profile: p });
+    if (stale() || interf.kind !== 'interference') return;
     interference = interf.result;
     setMetric('m-interf', String(interference.count), interference.count > 0);
-    const w = await analysis.run({ kind: 'workspace', profile: p, options: { voxelSizeMm: 6 } });
-    if (token !== analysisToken || w.kind !== 'workspace') return;
+    const w = await runTask({ kind: 'workspace', profile: p, options: { voxelSizeMm: 6 } });
+    if (stale() || w.kind !== 'workspace') return;
     workspace = w.result;
     setMetric('m-j', fmt(workspace.opposabilityJ, 3) + (workspace.mode === 'symmetric' ? ' (sym)' : ''));
     setMetric('m-overlap', fmt(workspace.totalOverlapCm3, 1));
     refreshOverlays();
     if (isOn(toggles.object)) void runGrasp(p);
   } catch (err) {
-    if (err instanceof AnalysisCancelledError) return;
+    if (err instanceof AnalysisCancelledError || stale()) return;
     setStatus(`Analysis failed: ${err instanceof Error ? err.message : String(err)}`, true);
   }
 }
 
 async function runGrasp(p: HandProfile): Promise<void> {
-  const token = analysisToken;
+  const lToken = loadToken;
+  const aToken = analysisToken;
+  const gToken = ++graspToken;
+  const stale = (): boolean =>
+    lToken !== loadToken || aToken !== analysisToken || gToken !== graspToken || !isOn(toggles.object);
   try {
-    const g = await analysis.run({ kind: 'grasp', profile: p, testObject: TEST_OBJECT });
-    if (token !== analysisToken || g.kind !== 'grasp') return;
+    const g = await runTask({ kind: 'grasp', profile: p, testObject: TEST_OBJECT });
+    if (stale() || g.kind !== 'grasp') return;
     setMetric('m-grasp', `${fmt(g.result.graspScore, 0)} (${g.result.contactCount})`);
   } catch (err) {
-    if (err instanceof AnalysisCancelledError) return;
+    if (err instanceof AnalysisCancelledError || stale()) return;
     setStatus(`Grasp analysis failed: ${err instanceof Error ? err.message : String(err)}`, true);
   }
 }
@@ -141,15 +166,23 @@ function populatePresets(p: HandProfile): void {
 
 function selectPreset(id: string): void {
   const target = poseEngine.getPreset(id);
-  if (!target) return;
-  poseEngine.startPreset(id);
-  viewer.setGhostTarget(target);
+  if (!target) {
+    viewer.setGhostTarget(null);
+    return;
+  }
+  // Fingers a preset does not list hold their current angles, so the ghost shows the same destination.
+  const destination = { ...poseEngine.getCurrent(), ...target };
+  if (poseEngine.startPreset(id)) viewer.setGhostTarget(destination);
 }
 
 async function loadProfile(id: string): Promise<void> {
   const entry = PROFILES.find((p) => p.id === id);
   if (!entry) return;
   const token = ++loadToken;
+  // Invalidate in-flight analysis for the previous profile right away.
+  ++analysisToken;
+  ++graspToken;
+  analysis.cancel();
   setStatus(`Loading ${entry.path}...`);
   try {
     const loaded = await loadProfileByPath(entry.path);
@@ -162,6 +195,7 @@ async function loadProfile(id: string): Promise<void> {
     populatePresets(loaded);
     workspace = null;
     interference = null;
+    refreshOverlays(); // restores an active Test Object right away; analysis overlays follow when it finishes
     selectPreset(presetSelect.value);
     setStatus(`${loaded.name} | ${loaded.fingers.length} fingers | clearance ${loaded.moduleClearanceMm} mm | offline preview`);
     void runAnalysis(loaded);
@@ -180,6 +214,7 @@ toggles.workspace.addEventListener('click', () => {
 });
 toggles.object.addEventListener('click', () => {
   const on = flip(toggles.object);
+  ++graspToken; // invalidates any in-flight grasp so a stale score cannot overwrite the cleared metric
   refreshOverlays();
   // Only start the grasp now if the workspace analysis has finished; otherwise runAnalysis() starts it
   // (a second request would supersede and cancel the in-flight workspace analysis).

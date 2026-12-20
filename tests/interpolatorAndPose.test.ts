@@ -251,3 +251,48 @@ describe('PoseEngine', () => {
     expect(() => e.importPoseJson(doc(null))).toThrow(/targets/);
   });
 });
+
+describe('remediation: interpolator settling and pose engine', () => {
+  it('isSettled() scales velocity (deg/ms) by the time constant before comparing with epsDeg', () => {
+    const interp = new VisualInterpolator({ timeConstantMs: 80 });
+    interp.snapTo(1, { sg90: 0, mcp: 0, pip: 0 });
+    interp.pushSample(1, { sg90: 0, mcp: 100, pip: 0 }, 0);
+    interp.step(16); // builds velocity (about 0.2 deg/ms on mcp)
+    const now = interp.getAngles(1)!;
+    interp.pushSample(1, now, 16); // target == value, so only the residual velocity remains
+    // |value - target| = 0 <= 1 and |velocity| <= 1, but |velocity| * tau (about 16 deg) > 1: not settled.
+    expect(interp.isSettled(1)).toBe(false);
+    for (let i = 0; i < 400; i++) interp.step(16);
+    expect(interp.isSettled()).toBe(true);
+  });
+
+  it('a PoseEngine without a profile interpolates new nodes from 0 at maxDegPerSec (no teleport)', () => {
+    const e = new PoseEngine(undefined, { maxDegPerSec: 100 });
+    expect(e.startTarget({ 1: { sg90: 0, mcp: 50, pip: 0 } })).toBe(true);
+    const first = e.step(100); // 100 deg/s * 0.1 s = 10 deg
+    expect(first[1].mcp).toBeCloseTo(10, 6);
+    expect(e.isActive()).toBe(true);
+    for (let i = 0; i < 20; i++) e.step(100);
+    expect(e.getCurrent()[1]).toEqual({ sg90: 0, mcp: 50, pip: 0 });
+    expect(e.isActive()).toBe(false);
+  });
+
+  it('startTarget starts every destination node from an explicit start pose', () => {
+    const e = new PoseEngine(loadProfileFile('3f_human'), { maxDegPerSec: 100 });
+    e.startTarget({ 2: { sg90: 0, mcp: 40, pip: 0 }, 3: { sg90: 0, mcp: 20, pip: 0 } });
+    const s = e.step(100);
+    expect(s[2].mcp).toBeCloseTo(10, 6);
+    expect(s[3].mcp).toBeCloseTo(5, 6); // synchronised: node 3 moves proportionally, not instantly
+  });
+
+  it('importPoseJson rejects non-canonical node keys such as "01" and " 1"', () => {
+    const e = new PoseEngine(loadProfileFile('3f_human'));
+    const doc = (key: string) =>
+      JSON.stringify({ format: 'robot_hand_studio.pose', version: 1, name: 'x', targets: { [key]: { sg90: 0, mcp: 0, pip: 0 } } });
+    expect(() => e.importPoseJson(doc('01'))).toThrow(/canonical/);
+    expect(() => e.importPoseJson(doc(' 1'))).toThrow(/canonical/);
+    expect(() => e.importPoseJson(doc('1.0'))).toThrow(/canonical/);
+    expect(e.importPoseJson(doc('1')).targets[1]).toEqual({ sg90: 0, mcp: 0, pip: 0 });
+  });
+});
+

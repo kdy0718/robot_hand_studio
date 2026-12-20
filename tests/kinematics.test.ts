@@ -8,6 +8,7 @@ import {
   KINEMATICS_ROOT,
   withUpdatedFingerBasePose,
 } from '../src/core/kinematics';
+import { resolveAssetUrl } from '../src/core/assetUrl';
 import { solveDipAngleDeg } from '../src/core/linkage';
 import {
   cloneProfile,
@@ -346,3 +347,90 @@ describe('loadProfileByPath', () => {
     ).rejects.toBeInstanceOf(ProfileValidationError);
   });
 });
+
+describe('remediation: validation hardening', () => {
+  it('clampAngles clamps non-finite inputs into joint ranges that exclude 0', () => {
+    const f = structuredClone(loadProfileFile('3f_human').fingers[1]);
+    f.joints.sg90.minDeg = 10;
+    f.joints.sg90.maxDeg = 70;
+    f.joints.mcp.minDeg = 15;
+    f.joints.pip.minDeg = 20;
+    expect(clampAngles(f, { sg90: NaN, mcp: Infinity, pip: undefined })).toEqual({ sg90: 10, mcp: 15, pip: 20 });
+    expect(clampAngles(f, { sg90: -Infinity, mcp: NaN, pip: NaN })).toEqual({ sg90: 10, mcp: 15, pip: 20 });
+    const fk = computeFingerFK(f, { sg90: NaN, mcp: NaN, pip: NaN });
+    expect(fk.anglesDeg).toEqual({ sg90: 10, mcp: 15, pip: 20 });
+  });
+
+  it('rejects sparse array holes in Vec3 / Vec6 tuples', () => {
+    const a = raw('3f_human');
+    delete a.fingers[0].basePose.offsetMm[1]; // keeps length 3, leaves a hole
+    expect(() => parseHandProfile(a)).toThrow(/finite/);
+    const b = raw('3f_human');
+    b.palm.meshAlignXyzRpy = [0, 0, 0, 0, 0, 0];
+    delete b.palm.meshAlignXyzRpy[3];
+    expect(() => parseHandProfile(b)).toThrow(/finite/);
+  });
+
+  it('checks preset mcp/pip against each finger own minDeg..maxDeg', () => {
+    const mcp = raw('3f_human');
+    mcp.fingers[1].joints.mcp.minDeg = 10; // the 'open' preset sets node 2 mcp = 0
+    expect(() => parseHandProfile(mcp)).toThrow(/outside the finger mcp range/);
+    const pip = raw('3f_human');
+    pip.fingers[1].joints.pip.maxDeg = 30; // the 'pinch' preset sets node 2 pip = 40
+    expect(() => parseHandProfile(pip)).toThrow(/outside the finger pip range/);
+    expect(parseHandProfile(raw('3f_human')).presets).toHaveLength(4);
+  });
+
+  it('rejects aliased node keys (01, " 1") in visuals.fingers and preset targets', () => {
+    const v = raw('3f_human');
+    v.visuals.fingers['01'] = { ...v.visuals.fingers['1'] };
+    expect(() => parseHandProfile(v)).toThrow(/canonical/);
+    const t = raw('3f_human');
+    t.presets[0].targets['01'] = { sg90: 0, mcp: 0, pip: 0 };
+    expect(() => parseHandProfile(t)).toThrow(/canonical/);
+    const s = raw('3f_human');
+    s.presets[0].targets[' 1'] = { sg90: 0, mcp: 0, pip: 0 };
+    expect(() => parseHandProfile(s)).toThrow(/canonical/);
+  });
+
+  it.each([
+    '%2e%2e/secret.stl',
+    '%252e%252e/secret.stl',
+    'a/..%2fb.stl',
+    'a.stl?x=1',
+    'a.stl#frag',
+    '//evil.example/x.stl',
+    '/abs/x.stl',
+    'C:/x.stl',
+    'a%00b.stl',
+    'a%zz.stl',
+    '../x.stl',
+    '..\\x.stl',
+    '',
+  ])('rejects mesh path %j', (bad) => {
+    const r = raw('3f_human');
+    r.palm.mesh = bad;
+    expect(() => parseHandProfile(r)).toThrow(ProfileValidationError);
+  });
+
+  it('resolveAssetUrl confines paths to assets/ and keeps valid paths unchanged', () => {
+    expect(resolveAssetUrl('./meshes/a.stl', '/')).toBe('/assets/meshes/a.stl');
+    expect(resolveAssetUrl('/meshes/a.stl', '/x/')).toBe('/x/assets/meshes/a.stl');
+    expect(resolveAssetUrl('meshes\\a.stl', '/x')).toBe('/x/assets/meshes/a.stl');
+    for (const bad of ['%2e%2e/x', '..', 'a/../b', 'x?y', 'x#y', '//h/x', 'a:b', '   ', 'a//b']) {
+      expect(() => resolveAssetUrl(bad, '/')).toThrow();
+    }
+  });
+
+  it('loadProfileByPath rejects an escaping path without fetching', async () => {
+    let called = 0;
+    const fetchFn = async () => {
+      called++;
+      return new Response('{}');
+    };
+    await expect(loadProfileByPath('../x.json', { baseUrl: '/', fetchFn })).rejects.toThrow();
+    await expect(loadProfileByPath('%2e%2e/x.json', { baseUrl: '/', fetchFn })).rejects.toThrow();
+    expect(called).toBe(0);
+  });
+});
+

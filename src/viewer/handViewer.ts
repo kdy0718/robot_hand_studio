@@ -26,7 +26,7 @@ import {
 } from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { InterferenceResult, TestObject, WorkspaceResult } from '../analysis/graspAnalyzer';
-import { computeHandFK, type HandFK, type JointAngles } from '../core/kinematics';
+import { computeHandFK, makeTransform, type HandFK, type JointAngles } from '../core/kinematics';
 import type { HandProfile, PoseTargets, Vec3 } from '../core/profileSchema';
 import { HandRig } from './handRig';
 import { MeshLoader } from './meshLoader';
@@ -123,7 +123,10 @@ export class HandViewer {
   // ---- profile / pose ------------------------------------------------------------------------
 
   setProfile(profile: HandProfile): void {
+    if (this.disposed) return;
     this.profile = profile;
+    // A ghost target belongs to the previous profile's preset; the caller re-applies one for the new profile.
+    this.ghostTargets = null;
     if (this.rig) this.scene.remove(this.rig.root);
     if (this.ghost) this.scene.remove(this.ghost.root);
     this.rig?.dispose();
@@ -135,18 +138,18 @@ export class HandViewer {
     this.scene.add(this.ghost.root);
     this.clearOverlays();
     this.applyPose(new Map());
-    if (this.ghostTargets) this.setGhostTarget(this.ghostTargets);
   }
 
   /** Update the actual (interpolated) articulated pose. */
   applyPose(angles: Map<number, Partial<JointAngles>>): void {
-    if (!this.profile || !this.rig) return;
+    if (this.disposed || !this.profile || !this.rig) return;
     this.lastFk = computeHandFK(this.profile, angles);
     this.rig.update(this.lastFk);
   }
 
   /** Commanded target pose rendered as a translucent ghost; null hides it. */
   setGhostTarget(targets: PoseTargets | null): void {
+    if (this.disposed) return;
     this.ghostTargets = targets;
     if (!this.profile || !this.ghost) return;
     if (targets) this.ghost.update(computeHandFK(this.profile, targets));
@@ -173,7 +176,7 @@ export class HandViewer {
   setWorkspaceOverlay(result: WorkspaceResult | null): void {
     this.disposeGroup(this.workspaceGroup);
     this.workspaceGroup = null;
-    if (!result) return;
+    if (!result || this.disposed) return;
     const group = new Group();
     const size = result.voxelSizeMm * 0.55;
     result.fingers.forEach((f, i) => {
@@ -200,7 +203,7 @@ export class HandViewer {
       disposeMaterial(this.objectMesh.material);
       this.objectMesh = null;
     }
-    if (!obj) return;
+    if (!obj || this.disposed) return;
     let geo: BufferGeometry;
     if (obj.kind === 'sphere') geo = new SphereGeometry(obj.radiusMm, 32, 20);
     else if (obj.kind === 'cylinder') {
@@ -214,11 +217,14 @@ export class HandViewer {
     this.overlays.add(this.objectMesh);
   }
 
-  /** Warning ring (in the XY plane, at each base) around every finger pair that violates clearance. */
+  /**
+   * Warning ring (in the XY plane, at each base) around every finger pair that violates clearance.
+   * Rings are built in palm-local coordinates and the group carries the wrist transform, like the hand rig.
+   */
   setInterferenceRings(result: InterferenceResult | null): void {
     this.disposeGroup(this.ringGroup);
     this.ringGroup = null;
-    if (!result || !this.profile || result.pairs.length === 0) return;
+    if (!result || !this.profile || this.disposed || result.pairs.length === 0) return;
     const group = new Group();
     const byId = new Map(this.profile.fingers.map((f) => [f.nodeId, f.basePose.offsetMm] as const));
     const mat = new LineBasicMaterial({ color: RING_COLOR });
@@ -239,6 +245,13 @@ export class HandViewer {
         group.add(new LineLoop(g, mat));
       }
     }
+    if (group.children.length === 0) {
+      mat.dispose(); // no ring owns it, so disposeGroup() would never reach it
+      return;
+    }
+    group.matrixAutoUpdate = false;
+    group.matrix.copy(makeTransform(this.profile.wrist.offsetMm, this.profile.wrist.rpyDeg));
+    group.matrixWorldNeedsUpdate = true;
     this.ringGroup = group;
     this.overlays.add(group);
   }

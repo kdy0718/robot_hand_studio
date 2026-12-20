@@ -162,6 +162,9 @@ export class PoseEngine {
     }
     const parsed: PoseTargets = {};
     for (const [key, t] of Object.entries(doc.targets as Record<string, unknown>)) {
+      if (!/^[1-9]\d*$/.test(key)) {
+        throw new PoseValidationError(`targets.${key}: nodeId must be a canonical integer 1..5`);
+      }
       const nodeId = Number(key);
       if (!Number.isInteger(nodeId) || nodeId < 1 || nodeId > 5) {
         throw new PoseValidationError(`targets.${key}: nodeId must be an integer 1..5`);
@@ -209,9 +212,13 @@ export class PoseEngine {
         ? options.maxDegPerSec
         : this.maxDegPerSec;
     const to: PoseTargets = { ...clonePose(this.current), ...this.normalizeTargets(targets) };
+    // Every destination node needs an explicit start pose, otherwise it would teleport on the first step.
+    const from: PoseTargets = {};
     let maxDelta = 0;
     for (const [k, t] of Object.entries(to)) {
-      const c = this.current[Number(k)] ?? { sg90: 0, mcp: 0, pip: 0 };
+      const id = Number(k);
+      const c = this.current[id] ? { ...this.current[id] } : this.defaultTargetFor(id);
+      from[id] = c;
       maxDelta = Math.max(maxDelta, Math.abs(t.sg90 - c.sg90), Math.abs(t.mcp - c.mcp), Math.abs(t.pip - c.pip));
     }
     if (maxDelta <= 1e-9) {
@@ -219,8 +226,13 @@ export class PoseEngine {
       this.trajectory = null;
       return true;
     }
-    this.trajectory = { from: clonePose(this.current), to, maxDeltaDeg: maxDelta, maxDegPerSec: rate, progress: 0 };
+    this.trajectory = { from, to, maxDeltaDeg: maxDelta, maxDegPerSec: rate, progress: 0 };
     return true;
+  }
+
+  private defaultTargetFor(id: number): PoseTarget {
+    const finger = this.profile?.fingers.find((f) => f.nodeId === id);
+    return clampTarget(finger, { sg90: 0, mcp: 0, pip: 0 });
   }
 
   isActive(): boolean {
@@ -243,7 +255,7 @@ export class PoseEngine {
       const next: PoseTargets = {};
       for (const [k, to] of Object.entries(tr.to)) {
         const id = Number(k);
-        const from = tr.from[id] ?? to;
+        const from = tr.from[id] ?? this.defaultTargetFor(id);
         next[id] = {
           sg90: from.sg90 + (to.sg90 - from.sg90) * p,
           mcp: from.mcp + (to.mcp - from.mcp) * p,

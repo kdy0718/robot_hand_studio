@@ -1,6 +1,12 @@
-import { BoxGeometry, Group, LineBasicMaterial, MeshStandardMaterial } from 'three';
+import { BoxGeometry, EdgesGeometry, Group, LineBasicMaterial, MeshStandardMaterial } from 'three';
+
+// EdgesGeometry.dispose lives on BufferGeometry's prototype; spy on it through the instance prototype chain.
+const EdgesGeometryProto = Object.getPrototypeOf(EdgesGeometry.prototype) as { dispose: () => void };
 import { describe, expect, it } from 'vitest';
+import { cloneProfile } from '../src/core/profileSchema';
 import { STATUS_FLAGS } from '../src/protocol/types';
+import { HandRig } from '../src/viewer/handRig';
+import { loadProfileFile } from './helpers';
 import { MeshLoader, buildProceduralLink, buildProceduralPalm, type FetchFn } from '../src/viewer/meshLoader';
 import {
   COLOR_AMBER,
@@ -232,3 +238,169 @@ describe('procedural CAD primitives (fallback geometry)', () => {
     expect(buildProceduralLink({ hubAxis: 'x', endMm: [0, 0, 0], radiusMm: 4 }, m, e).children).toHaveLength(2);
   });
 });
+
+describe('remediation: MeshLoader reload safety', () => {
+  const stlResponder = (state: { ok: boolean }) => async () => (state.ok ? respond(binaryStl()) : respond('nope', 404, 'text/plain'));
+
+  it('keeps the live shared geometry undisposed until replacements are in place', async () => {
+    const state = { ok: true };
+    const loader = new MeshLoader({ baseUrl: '/', fetchFn: stlResponder(state) });
+    const { m, e } = mats();
+    const loaded: Group[] = [];
+    loader.registerSlot({ meshPath: 'meshes/a.stl', material: m, edgeMaterial: e, onLoaded: (g) => loaded.push(g) });
+    const geo = (await loader.loadGeometry('meshes/a.stl'))!;
+    await Promise.resolve();
+    let disposed = 0;
+    geo.addEventListener('dispose', () => disposed++);
+    const reload = loader.reloadMeshes();
+    expect(disposed).toBe(0); // old geometry still referenced by the live mesh while the reload is pending
+    expect(await reload).toBe(1);
+    await Promise.resolve();
+    expect(disposed).toBe(1); // released only after the replacement is in place
+    loader.dispose();
+  });
+
+  it('discards a stale out-of-order load and releases its EdgesGeometry', async () => {
+    const releases: (() => void)[] = [];
+    const first = new Promise<void>((r) => releases.push(r));
+    let calls = 0;
+    const loader = new MeshLoader({
+      baseUrl: '/',
+      fetchFn: async () => {
+        calls++;
+        if (calls === 1) await first; // the initial load is held back past the reload
+        return respond(binaryStl());
+      },
+    });
+    const { m, e } = mats();
+    const loaded: Group[] = [];
+    loader.registerSlot({ meshPath: 'meshes/a.stl', material: m, edgeMaterial: e, onLoaded: (g) => loaded.push(g) });
+    expect(await loader.reloadMeshes()).toBe(1); // generation 1 wins
+    expect(loaded).toHaveLength(1);
+    let edgeDisposed = 0;
+    const origDispose = EdgesGeometryProto.dispose;
+    EdgesGeometryProto.dispose = function (this: unknown) {
+      edgeDisposed++;
+      return origDispose.call(this);
+    };
+    try {
+      releases[0]();
+      await new Promise((r) => setTimeout(r, 10));
+    } finally {
+      EdgesGeometryProto.dispose = origDispose;
+    }
+    expect(loaded).toHaveLength(1); // the stale (generation 0) result never reached onLoaded
+    expect(edgeDisposed).toBeGreaterThan(0);
+    loader.dispose();
+  });
+
+  it('calls onMiss when a previously loaded STL becomes unavailable', async () => {
+    const state = { ok: true };
+    const loader = new MeshLoader({ baseUrl: '/', fetchFn: stlResponder(state) });
+    const { m, e } = mats();
+    let loads = 0;
+    let misses = 0;
+    loader.registerSlot({ meshPath: 'meshes/a.stl', material: m, edgeMaterial: e, onLoaded: () => loads++, onMiss: () => misses++ });
+    await loader.loadGeometry('meshes/a.stl');
+    await Promise.resolve();
+    expect(loads).toBe(1);
+    state.ok = false;
+    expect(await loader.reloadMeshes()).toBe(0);
+    expect(misses).toBe(1);
+    loader.dispose();
+  });
+
+  it('does not fetch or register after dispose()', async () => {
+    let fetches = 0;
+    const loader = new MeshLoader({ baseUrl: '/', fetchFn: async () => (fetches++, respond(binaryStl())) });
+    loader.dispose();
+    expect(await loader.loadGeometry('meshes/a.stl')).toBeNull();
+    const { m, e } = mats();
+    let hits = 0;
+    loader.registerSlot({ meshPath: 'meshes/a.stl', material: m, edgeMaterial: e, onLoaded: () => hits++ });
+    expect(await loader.loadMesh('meshes/a.stl', undefined, m, e)).toBeNull();
+    expect(await loader.reloadMeshes()).toBe(0);
+    expect(fetches).toBe(0);
+    expect(hits).toBe(0);
+    expect(loader.cacheSize).toBe(0);
+  });
+
+  it('rejects an escaping mesh path without fetching', async () => {
+    let fetches = 0;
+    const loader = new MeshLoader({ baseUrl: '/', fetchFn: async () => (fetches++, respond(binaryStl())) });
+    expect(await loader.loadGeometry('../secret.stl')).toBeNull();
+    expect(await loader.loadGeometry('%2e%2e/secret.stl')).toBeNull();
+    expect(fetches).toBe(0);
+    loader.dispose();
+  });
+});
+
+describe('remediation: HandRig palm visuals and fallback restore', () => {
+  const stlFlag = (rig: HandRig): boolean | undefined => {
+    const palmHolder = rig.root.children[0] as Group;
+    const content = palmHolder.children[0] as Group;
+    return (content.children[0] as { userData: { sharedGeometry?: boolean } }).userData.sharedGeometry;
+  };
+  const tick = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 5));
+  };
+
+  it('uses profile.visuals.palm when profile.palm.mesh is omitted', async () => {
+    const p = cloneProfile(loadProfileFile('3f_human'));
+    delete p.palm.mesh;
+    delete p.palm.meshAlignXyzRpy;
+    p.visuals.palm = { mesh: 'meshes/custom/palm.stl', meshAlignXyzRpy: [1, 2, 3, 0, 0, 0] };
+    const c = recorder(() => respond(binaryStl()));
+    const loader = new MeshLoader({ baseUrl: '/', fetchFn: c.fetchFn });
+    const rig = new HandRig(p, { loader });
+    await tick();
+    expect(c.urls).toContain('/assets/meshes/custom/palm.stl');
+    expect(stlFlag(rig)).toBe(true);
+    const content = (rig.root.children[0] as Group).children[0] as Group;
+    expect(content.position.toArray()).toEqual([1, 2, 3]);
+    rig.dispose();
+    loader.dispose();
+  });
+
+  it('prefers visuals.palm over palm.mesh, and falls back to palm.mesh when visuals.palm has none', async () => {
+    const both = cloneProfile(loadProfileFile('3f_human'));
+    both.visuals.palm = { mesh: 'meshes/v/palm.stl' };
+    const c1 = recorder(() => respond('nope', 404, 'text/plain'));
+    const l1 = new MeshLoader({ baseUrl: '/', fetchFn: c1.fetchFn });
+    new HandRig(both, { loader: l1 }).dispose();
+    await tick();
+    expect(c1.urls).toContain('/assets/meshes/v/palm.stl');
+    expect(c1.urls).not.toContain('/assets/meshes/3f_human/palm.stl');
+    l1.dispose();
+
+    const only = cloneProfile(loadProfileFile('3f_human'));
+    only.visuals.palm = { fallbackRadiusMm: 3 };
+    const c2 = recorder(() => respond('nope', 404, 'text/plain'));
+    const l2 = new MeshLoader({ baseUrl: '/', fetchFn: c2.fetchFn });
+    new HandRig(only, { loader: l2 }).dispose();
+    await tick();
+    expect(c2.urls).toContain('/assets/meshes/3f_human/palm.stl');
+    l2.dispose();
+  });
+
+  it('restores the procedural palm when a previously loaded STL disappears on reload', async () => {
+    const state = { ok: true };
+    const loader = new MeshLoader({
+      baseUrl: '/',
+      fetchFn: async () => (state.ok ? respond(binaryStl()) : respond('nope', 404, 'text/plain')),
+    });
+    const rig = new HandRig(loadProfileFile('3f_human'), { loader });
+    await tick();
+    expect(stlFlag(rig)).toBe(true);
+    state.ok = false;
+    await loader.reloadMeshes();
+    expect(stlFlag(rig)).toBeUndefined(); // procedural box again
+    state.ok = true;
+    expect(await loader.reloadMeshes()).toBeGreaterThan(0);
+    expect(stlFlag(rig)).toBe(true);
+    rig.dispose();
+    loader.dispose();
+  });
+});
+

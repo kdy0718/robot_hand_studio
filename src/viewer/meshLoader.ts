@@ -118,6 +118,8 @@ export interface MeshSlot {
   edgeMaterial: LineBasicMaterial;
   /** Called with the STL-backed group when it loads (initially or after reloadMeshes()). */
   onLoaded(group: Group): void;
+  /** Optional: called when a load/reload misses (e.g. the STL was removed) so the consumer can restore a primitive. */
+  onMiss?(): void;
 }
 
 function looksLikeHtml(buf: ArrayBuffer): boolean {
@@ -132,6 +134,10 @@ export class MeshLoader {
   private readonly baseUrl: string | undefined;
   private readonly fetchFn: FetchFn;
   private disposed = false;
+  /** Bumped by every reloadMeshes()/dispose() so stale in-flight slot loads are discarded. */
+  private generation = 0;
+  /** Cached geometries replaced by a reload; disposed only once their replacements are in place. */
+  private retired: Promise<BufferGeometry | null>[] = [];
 
   constructor(options: MeshLoaderOptions = {}) {
     this.baseUrl = options.baseUrl;
@@ -144,6 +150,7 @@ export class MeshLoader {
 
   /** Cached STL geometry, or null on any failure (misses are cached too). Never throws. */
   loadGeometry(meshPath: string): Promise<BufferGeometry | null> {
+    if (this.disposed) return Promise.resolve(null);
     let p = this.cache.get(meshPath);
     if (!p) {
       p = this.fetchGeometry(meshPath);
@@ -162,6 +169,10 @@ export class MeshLoader {
       const buf = await res.arrayBuffer();
       if (buf.byteLength < 15 || buf.byteLength > MAX_STL_BYTES || looksLikeHtml(buf)) return null;
       const geometry = this.stl.parse(buf);
+      if (this.disposed) {
+        geometry.dispose();
+        return null;
+      }
       const pos = geometry.getAttribute('position');
       if (!pos || pos.count === 0) {
         geometry.dispose();
@@ -187,6 +198,7 @@ export class MeshLoader {
     material: Material,
     edgeMaterial: LineBasicMaterial,
   ): Promise<Group | null> {
+    if (this.disposed) return null;
     const geometry = await this.loadGeometry(meshPath);
     if (!geometry || this.disposed) return null;
     const group = new Group();
@@ -204,28 +216,44 @@ export class MeshLoader {
 
   /** Register a slot and try to load its STL now. Returns an unregister function. */
   registerSlot(slot: MeshSlot): () => void {
+    if (this.disposed) return () => undefined;
     this.slots.add(slot);
-    void this.applySlot(slot);
+    void this.applySlot(slot, this.generation);
     return () => {
       this.slots.delete(slot);
     };
   }
 
-  private async applySlot(slot: MeshSlot): Promise<boolean> {
+  private async applySlot(slot: MeshSlot, gen: number): Promise<boolean> {
     const group = await this.loadMesh(slot.meshPath, slot.meshAlignXyzRpy, slot.material, slot.edgeMaterial);
-    if (!group || !this.slots.has(slot)) return false;
+    if (this.disposed || gen !== this.generation || !this.slots.has(slot)) {
+      // Stale or unregistered: release the per-group EdgesGeometry (shared STL geometry is released by the cache).
+      if (group) disposeObject(group);
+      return false;
+    }
+    if (!group) {
+      slot.onMiss?.();
+      return false;
+    }
     slot.onLoaded(group);
     return true;
   }
 
-  /** Forget cached results (including misses) and retry every slot; newly dropped STLs replace primitives. */
+  /**
+   * Forget cached results (including misses) and retry every slot; newly dropped STLs replace primitives.
+   * Replaced geometries stay alive until the replacements are in place, so live meshes never lose their buffers.
+   */
   async reloadMeshes(): Promise<number> {
-    for (const g of this.cache.values()) {
-      void g.then((geo) => geo?.dispose());
-    }
+    if (this.disposed) return 0;
+    for (const g of this.cache.values()) this.retired.push(g);
     this.cache.clear();
-    const results = await Promise.all(Array.from(this.slots).map((s) => this.applySlot(s)));
-    return results.filter(Boolean).length;
+    const gen = ++this.generation;
+    const results = await Promise.all(Array.from(this.slots).map((s) => this.applySlot(s, gen)));
+    if (!this.disposed && gen === this.generation) {
+      for (const g of this.retired.splice(0)) void g.then((geo) => geo?.dispose());
+      return results.filter(Boolean).length;
+    }
+    return 0;
   }
 
   get cacheSize(): number {
@@ -234,7 +262,9 @@ export class MeshLoader {
 
   dispose(): void {
     this.disposed = true;
+    this.generation++;
     for (const g of this.cache.values()) void g.then((geo) => geo?.dispose());
+    for (const g of this.retired.splice(0)) void g.then((geo) => geo?.dispose());
     this.cache.clear();
     this.slots.clear();
   }

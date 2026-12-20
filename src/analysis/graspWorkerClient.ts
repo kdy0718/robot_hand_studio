@@ -27,6 +27,8 @@ interface Pending {
 export interface WorkerLike {
   onmessage: ((ev: MessageEvent<GraspWorkerResponse>) => void) | null;
   onerror: ((ev: ErrorEvent) => void) | null;
+  /** Optional so minimal test doubles stay compatible; real Workers fire it on structured-clone failures. */
+  onmessageerror?: ((ev: MessageEvent) => void) | null;
   postMessage(message: GraspWorkerRequest): void;
   terminate(): void;
 }
@@ -108,10 +110,21 @@ export class GraspWorkerClient {
   private runInWorker(task: GraspTask): Promise<GraspTaskResult> {
     const worker = this.ensureWorker();
     const id = this.nextId++;
-    return new Promise<GraspTaskResult>((resolve, reject) => {
-      this.pending = { id, resolve, reject };
-      worker.postMessage({ id, task });
+    let resolve!: (r: GraspTaskResult) => void;
+    let reject!: (e: Error) => void;
+    const promise = new Promise<GraspTaskResult>((res, rej) => {
+      resolve = res;
+      reject = rej;
     });
+    this.pending = { id, resolve, reject };
+    try {
+      // Outside the Promise executor: a synchronous send failure must reach run()'s catch and fall back.
+      worker.postMessage({ id, task });
+    } catch (err) {
+      if (this.pending?.id === id) this.pending = null;
+      throw err;
+    }
+    return promise;
   }
 
   private ensureWorker(): WorkerLike {
@@ -125,13 +138,15 @@ export class GraspWorkerClient {
       if (msg.ok) p.resolve(msg.payload);
       else p.reject(new Error(msg.error));
     };
-    w.onerror = () => {
+    const fail = () => {
       const p = this.pending;
       this.pending = null;
       this.killWorker();
       this.useFallback = true;
       if (p) p.reject(new Error('Analysis worker failed; falling back to direct calls'));
     };
+    w.onerror = fail;
+    w.onmessageerror = fail;
     this.worker = w;
     return w;
   }
@@ -140,6 +155,7 @@ export class GraspWorkerClient {
     if (this.worker) {
       this.worker.onmessage = null;
       this.worker.onerror = null;
+      this.worker.onmessageerror = null;
       this.worker.terminate();
       this.worker = null;
     }

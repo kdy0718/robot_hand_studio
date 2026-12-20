@@ -98,37 +98,73 @@ export interface WorkspaceResult {
 export const DEFAULT_VOXEL_SIZE_MM = 6;
 export const DEFAULT_SAMPLE_STEPS: Required<SampleSteps> = { sg90: 7, mcp: 20, pip: 20 };
 const DEFAULT_MAX_VOXELS = 4000;
-const KEY_OFFSET = 4096;
-const KEY_SPAN = 8192;
+export const MAX_AXIS_STEPS = 200;
+export const MAX_TOTAL_SAMPLES = 2_000_000;
+const STEP_AXES = ['sg90', 'mcp', 'pip'] as const;
+
+/**
+ * Validates per-axis sample counts (integers 1..MAX_AXIS_STEPS, defaults when undefined) and the total sample
+ * budget (steps product x fingers x snapshots). Throws on NaN, Infinity, non-integers, <= 0 or over budget.
+ */
+function resolveSteps(
+  input: SampleSteps | undefined,
+  defaults: Required<SampleSteps>,
+  fingerCount: number,
+  snapshotCount = 1,
+): Required<SampleSteps> {
+  const out = { ...defaults };
+  for (const k of STEP_AXES) {
+    const v = input?.[k];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 1 || v > MAX_AXIS_STEPS) {
+      throw new Error(`steps.${k} must be an integer between 1 and ${MAX_AXIS_STEPS}`);
+    }
+    out[k] = v;
+  }
+  const total = out.sg90 * out.mcp * out.pip * Math.max(1, fingerCount) * Math.max(1, snapshotCount);
+  if (total > MAX_TOTAL_SAMPLES) throw new Error(`Analysis sample budget exceeded (${total} > ${MAX_TOTAL_SAMPLES})`);
+  return out;
+}
 
 function linspace(lo: number, hi: number, n: number): number[] {
-  const count = Math.max(1, Math.floor(n));
+  if (!Number.isFinite(n) || n < 1) throw new Error('Invalid sample count');
+  const count = Math.floor(n);
   if (count === 1) return [Math.min(Math.max(0, lo), hi)];
   const out: number[] = [];
   for (let i = 0; i < count; i++) out.push(lo + ((hi - lo) * i) / (count - 1));
   return out;
 }
 
-function voxelKey(x: number, y: number, z: number, vs: number): number {
-  const ix = Math.floor(x / vs) + KEY_OFFSET;
-  const iy = Math.floor(y / vs) + KEY_OFFSET;
-  const iz = Math.floor(z / vs) + KEY_OFFSET;
-  return (ix * KEY_SPAN + iy) * KEY_SPAN + iz;
+/** Exact signed integer voxel cell; no fixed-width packing, so distinct cells can never alias. */
+type VoxelCoord = [number, number, number];
+
+function addVoxel(map: Map<string, VoxelCoord>, x: number, y: number, z: number, vs: number): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+    throw new Error('Non-finite FK fingertip coordinate');
+  }
+  const ix = Math.floor(x / vs);
+  const iy = Math.floor(y / vs);
+  const iz = Math.floor(z / vs);
+  if (!Number.isSafeInteger(ix) || !Number.isSafeInteger(iy) || !Number.isSafeInteger(iz)) {
+    throw new Error('Voxel index out of safe integer range; increase voxelSizeMm');
+  }
+  const key = `${ix},${iy},${iz}`;
+  if (!map.has(key)) map.set(key, [ix, iy, iz]);
 }
 
-function voxelCenter(key: number, vs: number): Vec3 {
-  const iz = (key % KEY_SPAN) - KEY_OFFSET;
-  const rest = Math.floor(key / KEY_SPAN);
-  const iy = (rest % KEY_SPAN) - KEY_OFFSET;
-  const ix = Math.floor(rest / KEY_SPAN) - KEY_OFFSET;
-  return [(ix + 0.5) * vs, (iy + 0.5) * vs, (iz + 0.5) * vs];
+function compareVoxelCoord(a: VoxelCoord, b: VoxelCoord): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 }
 
-function decimate(keys: number[], max: number): number[] {
-  if (keys.length <= max || max <= 0) return keys;
-  const stride = keys.length / max;
-  const out: number[] = [];
-  for (let i = 0; i < max; i++) out.push(keys[Math.floor(i * stride)]);
+function voxelCenterFromCoord(c: VoxelCoord, vs: number): Vec3 {
+  return [(c[0] + 0.5) * vs, (c[1] + 0.5) * vs, (c[2] + 0.5) * vs];
+}
+
+function decimate<T>(items: T[], max: number): T[] {
+  if (items.length <= max || max <= 0) return items;
+  const stride = items.length / max;
+  const out: T[] = [];
+  for (let i = 0; i < max; i++) out.push(items[Math.floor(i * stride)]);
   return out;
 }
 
@@ -138,19 +174,19 @@ function sampleFingerVoxels(
   palm: FingerFK['base'],
   vs: number,
   steps: Required<SampleSteps>,
-): { voxels: Set<number>; samples: number } {
+): { voxels: Map<string, VoxelCoord>; samples: number } {
   const j = finger.joints;
   const sg = linspace(j.sg90.minDeg, j.sg90.maxDeg, steps.sg90);
   const mc = linspace(Math.max(0, j.mcp.minDeg), Math.min(115, j.mcp.maxDeg), steps.mcp);
   const pp = linspace(Math.max(0, j.pip.minDeg), Math.min(115, j.pip.maxDeg), steps.pip);
-  const voxels = new Set<number>();
+  const voxels = new Map<string, VoxelCoord>();
   let samples = 0;
   for (const s of sg) {
     for (const m of mc) {
       for (const p of pp) {
         const fk = computeFingerFK(finger, { sg90: s, mcp: m, pip: p }, palm, { clamp: false });
         const t = fk.pointsMm.tip;
-        voxels.add(voxelKey(t[0], t[1], t[2], vs));
+        addVoxel(voxels, t[0], t[1], t[2], vs);
         samples++;
       }
     }
@@ -158,10 +194,10 @@ function sampleFingerVoxels(
   return { voxels, samples };
 }
 
-function intersectCount(a: Set<number>, b: Set<number>): number {
+function intersectCount(a: Map<string, VoxelCoord>, b: Map<string, VoxelCoord>): number {
   const [small, large] = a.size <= b.size ? [a, b] : [b, a];
   let n = 0;
-  for (const k of small) if (large.has(k)) n++;
+  for (const k of small.keys()) if (large.has(k)) n++;
   return n;
 }
 
@@ -186,16 +222,15 @@ export function analyzeWorkspaceAndOpposability(
     typeof options.voxelSizeMm === 'number' && Number.isFinite(options.voxelSizeMm) && options.voxelSizeMm > 0
       ? options.voxelSizeMm
       : DEFAULT_VOXEL_SIZE_MM;
-  const steps: Required<SampleSteps> = {
-    sg90: options.steps?.sg90 ?? DEFAULT_SAMPLE_STEPS.sg90,
-    mcp: options.steps?.mcp ?? DEFAULT_SAMPLE_STEPS.mcp,
-    pip: options.steps?.pip ?? DEFAULT_SAMPLE_STEPS.pip,
-  };
-  const maxVoxels = options.maxVoxelsPerFinger ?? DEFAULT_MAX_VOXELS;
+  const steps = resolveSteps(options.steps, DEFAULT_SAMPLE_STEPS, profile.fingers.length);
+  const maxVoxels =
+    typeof options.maxVoxelsPerFinger === 'number' && Number.isFinite(options.maxVoxelsPerFinger)
+      ? Math.max(0, Math.floor(options.maxVoxelsPerFinger))
+      : DEFAULT_MAX_VOXELS;
   const voxelMm3 = vs * vs * vs;
   const palm = computeHandFK(profile, undefined).palm;
 
-  const sets = new Map<number, Set<number>>();
+  const sets = new Map<number, Map<string, VoxelCoord>>();
   const fingers: FingerWorkspace[] = [];
   for (const finger of profile.fingers) {
     const { voxels, samples } = sampleFingerVoxels(finger, palm, vs, steps);
@@ -207,7 +242,9 @@ export function analyzeWorkspaceAndOpposability(
       voxelCount: voxels.size,
       volumeMm3,
       volumeCm3: volumeMm3 / 1000,
-      voxelsMm: decimate(Array.from(voxels).sort((a, b) => a - b), maxVoxels).map((k) => voxelCenter(k, vs)),
+      voxelsMm: decimate(Array.from(voxels.values()).sort(compareVoxelCoord), maxVoxels).map((c) =>
+        voxelCenterFromCoord(c, vs),
+      ),
     });
   }
 
@@ -217,7 +254,7 @@ export function analyzeWorkspaceAndOpposability(
     for (let j = i + 1; j < profile.fingers.length; j++) {
       const a = profile.fingers[i].nodeId;
       const b = profile.fingers[j].nodeId;
-      const n = intersectCount(sets.get(a) as Set<number>, sets.get(b) as Set<number>);
+      const n = intersectCount(sets.get(a) as Map<string, VoxelCoord>, sets.get(b) as Map<string, VoxelCoord>);
       const mm3 = n * voxelMm3;
       pairOverlaps.push({ nodeA: a, nodeB: b, voxelCount: n, volumeMm3: mm3, volumeCm3: mm3 / 1000 });
       pairVolume.set(`${a}:${b}`, mm3);
@@ -248,12 +285,18 @@ export function analyzeWorkspaceAndOpposability(
   const opposabilityJ = d > 0 ? weightedSum / (d * d * d) : 0;
 
   // Voxels shared by >= 2 fingers (highlighted overlap volume).
-  const counts = new Map<number, number>();
-  for (const s of sets.values()) for (const k of s) counts.set(k, (counts.get(k) ?? 0) + 1);
-  const overlapKeys: number[] = [];
-  for (const [k, c] of counts) if (c >= 2) overlapKeys.push(k);
-  overlapKeys.sort((a, b) => a - b);
-  const totalOverlapMm3 = overlapKeys.length * voxelMm3;
+  const counts = new Map<string, { n: number; coord: VoxelCoord }>();
+  for (const s of sets.values()) {
+    for (const [k, coord] of s) {
+      const e = counts.get(k);
+      if (e) e.n++;
+      else counts.set(k, { n: 1, coord });
+    }
+  }
+  const overlapCoords: VoxelCoord[] = [];
+  for (const e of counts.values()) if (e.n >= 2) overlapCoords.push(e.coord);
+  overlapCoords.sort(compareVoxelCoord);
+  const totalOverlapMm3 = overlapCoords.length * voxelMm3;
 
   return {
     voxelSizeMm: vs,
@@ -265,7 +308,7 @@ export function analyzeWorkspaceAndOpposability(
     pairOverlaps,
     totalOverlapMm3,
     totalOverlapCm3: totalOverlapMm3 / 1000,
-    overlapVoxelsMm: decimate(overlapKeys, maxVoxels).map((k) => voxelCenter(k, vs)),
+    overlapVoxelsMm: decimate(overlapCoords, maxVoxels).map((c) => voxelCenterFromCoord(c, vs)),
   };
 }
 
@@ -322,7 +365,6 @@ export const DEFAULT_CONTACT_TOLERANCE_MM = 3;
 export const DEFAULT_GRASP_STEPS: Required<SampleSteps> = { sg90: 5, mcp: 14, pip: 14 };
 const DEFAULT_LINK_RADIUS_MM = 5;
 const PENETRATION_EPS_MM = 1e-6;
-const LINK_SAMPLES = 5;
 
 /** Signed distance to the object surface (negative inside). */
 export function objectSignedDistance(obj: TestObject, p: Vec3): number {
@@ -361,17 +403,33 @@ export function objectNormal(obj: TestObject, p: Vec3): Vec3 {
   return len > 0 ? [g[0] / len, g[1] / len, g[2] / len] : [0, 0, 1];
 }
 
+/** True for a dense 3-element array (no sparse holes) whose entries are numbers satisfying `pred`. */
+function isDenseVec3(v: unknown, pred: (n: number) => boolean): boolean {
+  if (!Array.isArray(v) || v.length !== 3 || !(0 in v) || !(1 in v) || !(2 in v)) return false;
+  for (let i = 0; i < 3; i++) {
+    const n: unknown = v[i];
+    if (typeof n !== 'number' || !pred(n)) return false;
+  }
+  return true;
+}
+
 function validateObject(obj: TestObject): void {
+  if (typeof obj !== 'object' || obj === null) throw new Error('testObject must be an object');
   const finite = (v: number) => Number.isFinite(v);
-  if (!obj.centerMm.every(finite)) throw new Error('testObject.centerMm must be finite');
-  if (obj.kind === 'sphere' && !(obj.radiusMm > 0 && finite(obj.radiusMm))) throw new Error('sphere radiusMm must be > 0');
-  if (obj.kind === 'cylinder') {
-    if (!(obj.radiusMm > 0 && finite(obj.radiusMm)) || !(obj.heightMm > 0 && finite(obj.heightMm))) {
+  const positive = (v: number) => Number.isFinite(v) && v > 0;
+  if (!isDenseVec3(obj.centerMm, finite)) throw new Error('testObject.centerMm must be 3 finite numbers');
+  if (obj.kind === 'sphere') {
+    if (!positive(obj.radiusMm)) throw new Error('sphere radiusMm must be > 0');
+  } else if (obj.kind === 'cylinder') {
+    if (!positive(obj.radiusMm) || !positive(obj.heightMm)) {
       throw new Error('cylinder radiusMm and heightMm must be > 0');
     }
     if (obj.axis !== 'x' && obj.axis !== 'y' && obj.axis !== 'z') throw new Error('cylinder axis must be x, y or z');
+  } else if (obj.kind === 'prism') {
+    if (!isDenseVec3(obj.sizeMm, positive)) throw new Error('prism sizeMm must be 3 positive finite numbers');
+  } else {
+    throw new Error('testObject.kind must be sphere, cylinder or prism');
   }
-  if (obj.kind === 'prism' && !obj.sizeMm.every((s) => s > 0 && finite(s))) throw new Error('prism sizeMm must be > 0');
 }
 
 function characteristicRadius(obj: TestObject): number {
@@ -457,6 +515,74 @@ function lerp3(a: Vec3, b: Vec3, t: number): Vec3 {
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 }
 
+interface SegmentHit {
+  t: number;
+  pt: Vec3;
+  /** Signed distance at the closest point found. */
+  sd: number;
+  /** Conservative lower bound of the signed distance over the whole segment. */
+  lowerBoundSd: number;
+}
+
+const TERNARY_ITERATIONS = 32;
+
+/**
+ * Closest point of segment a-b to the object surface. objectSignedDistance is convex and 1-Lipschitz for all
+ * three shapes, so a sphere has an exact closed form and cylinder/prism use a convex ternary search; the
+ * returned lower bound accounts for the residual interval, so no penetration between samples can be missed.
+ */
+function closestPointOnSegmentToObject(obj: TestObject, a: Vec3, b: Vec3): SegmentHit {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const dz = b[2] - a[2];
+  const lenSq = dx * dx + dy * dy + dz * dz;
+  const len = Math.sqrt(lenSq);
+  if (len <= 1e-12) {
+    const sd = objectSignedDistance(obj, a);
+    return { t: 0, pt: a, sd, lowerBoundSd: sd };
+  }
+  if (obj.kind === 'sphere') {
+    const c = obj.centerMm;
+    const t = Math.min(1, Math.max(0, ((c[0] - a[0]) * dx + (c[1] - a[1]) * dy + (c[2] - a[2]) * dz) / lenSq));
+    const pt = lerp3(a, b, t);
+    const sd = objectSignedDistance(obj, pt);
+    return { t, pt, sd, lowerBoundSd: sd };
+  }
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < TERNARY_ITERATIONS; i++) {
+    const m1 = lo + (hi - lo) / 3;
+    const m2 = hi - (hi - lo) / 3;
+    const s1 = objectSignedDistance(obj, lerp3(a, b, m1));
+    const s2 = objectSignedDistance(obj, lerp3(a, b, m2));
+    if (s1 < s2) hi = m2;
+    else if (s1 > s2) lo = m1;
+    else {
+      lo = m1;
+      hi = m2;
+    }
+  }
+  let bestT = 0;
+  let bestSd = objectSignedDistance(obj, a);
+  for (const t of [1, (lo + hi) / 2]) {
+    const sd = objectSignedDistance(obj, lerp3(a, b, t));
+    if (sd < bestSd) {
+      bestSd = sd;
+      bestT = t;
+    }
+  }
+  return { t: bestT, pt: lerp3(a, b, bestT), sd: bestSd, lowerBoundSd: bestSd - ((hi - lo) * len) / 2 };
+}
+
+/** 1-Lipschitz lower bound of (signed distance - radius) over a segment from its two ends and midpoint. */
+function quickLowerGap(obj: TestObject, a: Vec3, b: Vec3, radius: number): number {
+  const sd0 = objectSignedDistance(obj, a);
+  const sd1 = objectSignedDistance(obj, b);
+  const sdMid = objectSignedDistance(obj, lerp3(a, b, 0.5));
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  return Math.min(sd0 + sdMid, sdMid + sd1) / 2 - len / 4 - radius;
+}
+
 function searchFingerContact(
   profile: HandProfile,
   finger: FingerDef,
@@ -487,27 +613,30 @@ function searchFingerContact(
         let penetrates = false;
         let stateBest: Best | null = null;
         for (const L of links) {
-          for (let i = 0; i <= LINK_SAMPLES; i++) {
-            const pt = lerp3(L.seg.startMm, L.seg.endMm, i / LINK_SAMPLES);
-            const sd = objectSignedDistance(obj, pt);
-            const gap = sd - L.r;
-            if (gap < -PENETRATION_EPS_MM) {
-              penetrates = true;
-              break;
-            }
-            if (L.name !== null && (stateBest === null || gap < stateBest.gap)) {
-              const name: ContactLink = L.name === 'distal' && i === LINK_SAMPLES ? 'tip' : L.name;
-              const n = objectNormal(obj, pt);
-              stateBest = {
-                gap,
-                link: name,
-                point: [pt[0] - n[0] * sd, pt[1] - n[1] * sd, pt[2] - n[2] * sd],
-                normal: n,
-                angles: { sg90: s, mcp: m, pip: p },
-              };
-            }
+          const a = L.seg.startMm;
+          const b = L.seg.endMm;
+          // Fast reject: provably clear of the object, and (for contact links) cannot beat the current best.
+          if (obj.kind !== 'sphere') {
+            const q = quickLowerGap(obj, a, b, L.r);
+            if (q >= 0 && (L.name === null || (stateBest !== null && q >= stateBest.gap))) continue;
           }
-          if (penetrates) break;
+          const res = closestPointOnSegmentToObject(obj, a, b);
+          if (res.lowerBoundSd - L.r < -PENETRATION_EPS_MM) {
+            penetrates = true;
+            break;
+          }
+          const gap = res.sd - L.r;
+          if (L.name !== null && (stateBest === null || gap < stateBest.gap)) {
+            const name: ContactLink = L.name === 'distal' && res.t >= 1 - 1e-3 ? 'tip' : L.name;
+            const n = objectNormal(obj, res.pt);
+            stateBest = {
+              gap,
+              link: name,
+              point: [res.pt[0] - n[0] * res.sd, res.pt[1] - n[1] * res.sd, res.pt[2] - n[2] * res.sd],
+              normal: n,
+              angles: { sg90: s, mcp: m, pip: p },
+            };
+          }
         }
         if (!penetrates && stateBest && (best === null || stateBest.gap < best.gap)) best = stateBest;
       }
@@ -537,11 +666,7 @@ function searchFingerContact(
 export function evaluateTestObjectGrasp(profile: HandProfile, testObject: TestObject, options: GraspOptions = {}): GraspResult {
   validateObject(testObject);
   const tol = options.contactToleranceMm ?? DEFAULT_CONTACT_TOLERANCE_MM;
-  const steps: Required<SampleSteps> = {
-    sg90: options.steps?.sg90 ?? DEFAULT_GRASP_STEPS.sg90,
-    mcp: options.steps?.mcp ?? DEFAULT_GRASP_STEPS.mcp,
-    pip: options.steps?.pip ?? DEFAULT_GRASP_STEPS.pip,
-  };
+  const steps = resolveSteps(options.steps, DEFAULT_GRASP_STEPS, profile.fingers.length);
   const fallbackRadius = options.defaultLinkRadiusMm ?? DEFAULT_LINK_RADIUS_MM;
   const palm = computeHandFK(profile, undefined).palm;
 
@@ -606,6 +731,11 @@ export interface CompareOptions {
 
 /** One comparison row per snapshot. Snapshots without a test object report 0 contacts / score 0. */
 export function compareLayoutSnapshots(snapshots: LayoutSnapshot[], options: CompareOptions = {}): SnapshotComparisonRow[] {
+  // Validate the combined sample budgets up front, before any FK work.
+  const totalFingers = snapshots.reduce((n, s) => n + s.profile.fingers.length, 0);
+  const graspFingers = snapshots.reduce((n, s) => n + (s.testObject ? s.profile.fingers.length : 0), 0);
+  resolveSteps(options.workspace?.steps, DEFAULT_SAMPLE_STEPS, totalFingers);
+  resolveSteps(options.grasp?.steps, DEFAULT_GRASP_STEPS, graspFingers);
   return snapshots.map((s) => {
     const interference = checkModuleInterference(s.profile);
     const ws = analyzeWorkspaceAndOpposability(s.profile, options.workspace);

@@ -153,7 +153,13 @@ export class VisualInterpolator {
   isSettled(epsDeg: number = SETTLE_EPS_DEG): boolean {
     for (const n of this.nodes.values()) {
       for (const k of AXES) {
-        if (Math.abs(n[k].value - n[k].target) > epsDeg || Math.abs(n[k].velocity) > epsDeg) return false;
+        // velocity is deg/ms; scaling by the time constant (ms) gives degrees, comparable with epsDeg.
+        if (
+          Math.abs(n[k].value - n[k].target) > epsDeg ||
+          Math.abs(n[k].velocity) * this.timeConstantMs > epsDeg
+        ) {
+          return false;
+        }
       }
     }
     return true;

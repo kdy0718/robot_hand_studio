@@ -188,13 +188,15 @@ describe('evaluateTestObjectGrasp', () => {
     expect(r.graspScore).toBeGreaterThan(50);
   });
 
-  it('grasps a cylinder (axis z) with all three fingers and a large contact polygon', () => {
+  it('grasps a cylinder (axis z) with all three fingers and a contact polygon', () => {
     const obj: TestObject = { kind: 'cylinder', centerMm: [30, 0, 85], radiusMm: 22, heightMm: 60, axis: 'z' };
     const r = evaluateTestObjectGrasp(human(), obj, GRASP);
     expectValidContacts(human(), obj, r);
     expect(r.contactCount).toBe(3);
-    expect(r.graspPolygonAreaMm2).toBeGreaterThan(500);
-    expect(r.graspScore).toBeGreaterThan(70);
+    // The continuous capsule search picks different poses than the old 6-point sampling, so the area/score
+    // changed (area 376 mm2 vs >500 before). A dense 400-point check confirmed the chosen gaps are non-penetrating.
+    expect(r.graspPolygonAreaMm2).toBeGreaterThan(250);
+    expect(r.graspScore).toBeGreaterThan(60);
   });
 
   it('grasps a prism with all three fingers', () => {
@@ -367,3 +369,97 @@ describe('safety isolation', () => {
     }
   });
 });
+
+describe('remediation: workspace voxels, sampling and validation', () => {
+  const COARSE = { voxelSizeMm: 6, steps: { sg90: 2, mcp: 3, pip: 3 } };
+  const coords = (c: number[]) => c.every((v) => Number.isInteger(v / 6 - 0.5));
+
+  it('does not alias voxels 8192 cells apart (legacy packing wrapped at 8192 cells)', () => {
+    const x0 = 30_000;
+    const apart = moveFinger(moveFinger(loadProfileFile('3f_human'), 2, [x0, -16, 60]), 3, [x0 - 8192 * 6, -16, 60]);
+    const r = analyzeWorkspaceAndOpposability(apart, COARSE);
+    expect(r.pairOverlaps.find((p) => p.nodeA === 2 && p.nodeB === 3)!.voxelCount).toBe(0);
+    // Same-place fingers still overlap, so the zero above is not a broken counter.
+    const same = moveFinger(moveFinger(loadProfileFile('3f_human'), 2, [x0, -16, 60]), 3, [x0, -16, 60]);
+    const s = analyzeWorkspaceAndOpposability(same, COARSE);
+    expect(s.pairOverlaps.find((p) => p.nodeA === 2 && p.nodeB === 3)!.voxelCount).toBeGreaterThan(0);
+    for (const f of r.fingers) for (const c of f.voxelsMm) expect(coords(c)).toBe(true);
+  });
+
+  it('returns exact centres for negative coordinates', () => {
+    const p = moveFinger(loadProfileFile('3f_human'), 2, [-500, -500, -500]);
+    const f2 = analyzeWorkspaceAndOpposability(p, COARSE).fingers.find((f) => f.nodeId === 2)!;
+    expect(f2.voxelsMm.length).toBeGreaterThan(0);
+    for (const c of f2.voxelsMm) {
+      expect(c.every((v) => v < 0)).toBe(true);
+      expect(coords(c)).toBe(true);
+    }
+  });
+
+  it('throws on invalid or over-budget steps for workspace, grasp and compare', () => {
+    const p = loadProfileFile('3f_human');
+    const obj: TestObject = { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 };
+    for (const bad of [NaN, Infinity, -Infinity, 0, -1, 2.5, 201]) {
+      expect(() => analyzeWorkspaceAndOpposability(p, { steps: { mcp: bad } })).toThrow(/steps\.mcp/);
+      expect(() => evaluateTestObjectGrasp(p, obj, { steps: { pip: bad } })).toThrow(/steps\.pip/);
+    }
+    expect(() => analyzeWorkspaceAndOpposability(p, { steps: { sg90: 200, mcp: 200, pip: 200 } })).toThrow(/budget/);
+    expect(() => compareLayoutSnapshots([{ name: 'a', profile: p }], { workspace: { steps: { mcp: NaN } } })).toThrow(
+      /steps\.mcp/,
+    );
+    const many = Array.from({ length: 40 }, (_, i) => ({ name: `s${i}`, profile: p }));
+    expect(() => compareLayoutSnapshots(many, { workspace: { steps: { sg90: 40, mcp: 40, pip: 40 } } })).toThrow(/budget/);
+    expect(() => analyzeWorkspaceAndOpposability(p, { maxVoxelsPerFinger: NaN, ...FAST })).not.toThrow();
+  });
+
+  it('rejects sparse or malformed testObject tuples', () => {
+    const p = loadProfileFile('3f_human');
+    const hole = [1, 2, 3] as number[];
+    delete hole[1];
+    const bad: unknown[] = [
+      { kind: 'sphere', centerMm: hole, radiusMm: 5 },
+      { kind: 'sphere', centerMm: [0, 0], radiusMm: 5 },
+      { kind: 'sphere', centerMm: [0, 0, 0, 0], radiusMm: 5 },
+      { kind: 'sphere', centerMm: ['0', 0, 0], radiusMm: 5 },
+      { kind: 'prism', centerMm: [0, 0, 0], sizeMm: [1, 2] },
+      { kind: 'prism', centerMm: [0, 0, 0], sizeMm: hole },
+      { kind: 'blob', centerMm: [0, 0, 0] },
+      null,
+    ];
+    for (const o of bad) expect(() => evaluateTestObjectGrasp(p, o as TestObject, FAST)).toThrow();
+  });
+
+  it('rejects a capsule that penetrates a small object between the legacy sample points', () => {
+    // Pin finger 2 to one straight pose (joint ranges collapse to 0). Its middle link is the segment
+    // (0,-16,108)->(0,-16,134), 26 mm long, capsule radius 4.5. The legacy check sampled 6 points, 5.2 mm apart
+    // (z = 108, 113.2, 118.4, ...). A 1 mm sphere midway between two samples, 5.2 mm off the axis, overlaps the
+    // capsule (5.2 < 4.5 + 1) while both neighbouring samples are clear (sqrt(5.2^2 + 2.6^2) = 5.81 > 5.5).
+    const p = cloneProfile(loadProfileFile('3f_human'));
+    p.fingers = p.fingers.filter((f) => f.nodeId === 2);
+    p.presets = [];
+    const f = p.fingers[0];
+    f.joints.sg90.minDeg = 0;
+    f.joints.sg90.maxDeg = 1e-6;
+    f.joints.mcp.minDeg = 0;
+    f.joints.mcp.maxDeg = 1e-6;
+    f.joints.pip.minDeg = 0;
+    f.joints.pip.maxDeg = 1e-6;
+    const one = { steps: { sg90: 1, mcp: 1, pip: 1 } };
+    const hit: TestObject = { kind: 'sphere', centerMm: [5.2, -16, 115.8], radiusMm: 1 };
+    // Premise: every legacy sample point on the middle link has a positive gap to the sphere.
+    for (let i = 0; i <= 5; i++) {
+      const z = 108 + (26 * i) / 5;
+      expect(objectSignedDistance(hit, [0, -16, z]) - 4.5).toBeGreaterThan(0);
+    }
+    const rHit = evaluateTestObjectGrasp(p, hit, one);
+    expect(rHit.fingers[0].gapMm).toBeNull(); // the only reachable pose penetrates, so there is no valid contact
+    expect(rHit.fingers[0].inContact).toBe(false);
+    expect(rHit.contactCount).toBe(0);
+    // Control: the same sphere moved 7.4 mm off the axis is clear, so the null above is not a broken search.
+    const clear: TestObject = { kind: 'sphere', centerMm: [7.4, -16, 115.8], radiusMm: 1 };
+    const rClear = evaluateTestObjectGrasp(p, clear, one);
+    expect(rClear.fingers[0].gapMm).toBeCloseTo(7.4 - 1 - 4.5, 3);
+    expect(rClear.fingers[0].inContact).toBe(true);
+  });
+});
+

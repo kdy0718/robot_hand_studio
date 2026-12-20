@@ -95,8 +95,8 @@ function axisRotation(axis: JointAxis, signedDeg: number): Matrix4 {
 }
 
 function clampNum(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return 0;
-  return v < lo ? lo : v > hi ? hi : v;
+  const safe = Number.isFinite(v) ? v : 0; // non-finite -> 0, then clamped into [lo, hi]
+  return safe < lo ? lo : safe > hi ? hi : safe;
 }
 
 function originOf(m: Matrix4): Vec3 {
