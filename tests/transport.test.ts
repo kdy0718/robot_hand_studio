@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LineSplitter, validateOutgoingLine } from '../src/transport/types';
+import { LineSplitter, MAX_INCOMING_LINE_CHARS, validateOutgoingLine } from '../src/transport/types';
 import { WebSerialTransport } from '../src/transport/webSerial';
 
 describe('validateOutgoingLine', () => {
@@ -47,6 +47,32 @@ describe('LineSplitter', () => {
 
   it('drops blank lines', () => {
     expect(new LineSplitter().push('\n\r\n\r')).toEqual([]);
+  });
+
+  it('discards an unterminated frame over MAX_INCOMING_LINE_CHARS and resyncs on the next newline', () => {
+    const s = new LineSplitter();
+    expect(s.push('X'.repeat(MAX_INCOMING_LINE_CHARS + 10))).toEqual([]);
+    expect(s.push('more junk without a terminator')).toEqual([]);
+    expect(s.push('\nok\n')).toEqual(['ok']); // the oversized frame is dropped, not emitted
+  });
+
+  it('keeps memory bounded across many oversized chunks', () => {
+    const s = new LineSplitter(64);
+    for (let i = 0; i < 100; i++) expect(s.push('Z'.repeat(1000))).toEqual([]);
+    expect(s.push('\r\nnext\r\n')).toEqual(['next']);
+  });
+
+  it('accepts a frame of exactly the maximum length and rejects one char more', () => {
+    const s = new LineSplitter(8);
+    expect(s.push('12345678\n')).toEqual(['12345678']);
+    expect(s.push('123456789\nok\n')).toEqual(['ok']);
+  });
+
+  it('reset() clears an in-progress overflow', () => {
+    const s = new LineSplitter(4);
+    s.push('toolong');
+    s.reset();
+    expect(s.push('ok\n')).toEqual(['ok']);
   });
 });
 
@@ -182,5 +208,167 @@ describe('WebSerialTransport', () => {
     const t = new WebSerialTransport();
     await expect(t.connect()).rejects.toThrow(/not available/i);
     expect(t.isConnected()).toBe(false);
+  });
+});
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((r) => {
+    release = r;
+  });
+  return { promise, release };
+}
+
+describe('WebSerialTransport sessions and write preemption', () => {
+  it('deduplicates concurrent connect() calls', async () => {
+    const fake = makeFakePort();
+    const requestPort = vi.fn(async () => fake.port);
+    const t = new WebSerialTransport({ requestPort });
+    await Promise.all([t.connect(), t.connect(), t.connect()]);
+    expect(requestPort).toHaveBeenCalledTimes(1);
+    expect(fake.open).toHaveBeenCalledTimes(1);
+    expect(t.isConnected()).toBe(true);
+    await t.disconnect();
+  });
+
+  it('releases the writer lock and closes the port if getReader() throws', async () => {
+    const writable = new WritableStream<Uint8Array>({ write() {} });
+    const close = vi.fn(async () => {});
+    const port = {
+      open: vi.fn(async () => {}),
+      setSignals: vi.fn(async () => {}),
+      close,
+      writable,
+      readable: {
+        getReader: () => {
+          throw new Error('reader boom');
+        },
+      },
+    } as unknown as SerialPort;
+    const t = new WebSerialTransport({ requestPort: async () => port });
+    await expect(t.connect()).rejects.toThrow('reader boom');
+    expect(writable.locked).toBe(false);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(t.isConnected()).toBe(false);
+  });
+
+  it('aborts an in-progress connect() when disconnect() is called, without opening the port', async () => {
+    const fake = makeFakePort();
+    const gate = deferred();
+    const t = new WebSerialTransport({
+      requestPort: async () => {
+        await gate.promise;
+        return fake.port;
+      },
+    });
+    const c = t.connect();
+    const d = t.disconnect();
+    gate.release();
+    await expect(c).rejects.toThrow(/aborted/i);
+    await d;
+    expect(fake.open).not.toHaveBeenCalled();
+    expect(t.isConnected()).toBe(false);
+  });
+
+  it('reports disconnected immediately even if port.close() stalls', async () => {
+    const fake = makeFakePort();
+    const closeGate = deferred();
+    fake.close.mockImplementation(() => closeGate.promise);
+    const { t } = await connected(fake);
+    const states: boolean[] = [];
+    t.onStateChange((c) => states.push(c));
+    const d = t.disconnect();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(t.isConnected()).toBe(false);
+    expect(states).toEqual([false]);
+    closeGate.release();
+    await d;
+  });
+
+  it('keeps a new session isolated from the previous one', async () => {
+    const first = makeFakePort();
+    const second = makeFakePort();
+    const ports = [first.port, second.port];
+    const t = new WebSerialTransport({ requestPort: async () => ports.shift() as SerialPort });
+    const lines: string[] = [];
+    const states: boolean[] = [];
+    t.onLine((l) => lines.push(l));
+    t.onStateChange((c) => states.push(c));
+    await t.connect();
+    first.feed('one\n');
+    await vi.waitFor(() => expect(lines).toEqual(['one']));
+    await t.disconnect();
+    await t.connect();
+    second.feed('two\r\n');
+    await vi.waitFor(() => expect(lines).toEqual(['one', 'two']));
+    expect(states).toEqual([true, false, true]);
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(second.close).not.toHaveBeenCalled();
+    expect(t.isConnected()).toBe(true);
+    await t.disconnect();
+  });
+
+  it('lets STOP preempt queued, unsent motion lines while a write is stalled', async () => {
+    const gate = deferred();
+    const chunks: string[] = [];
+    let first = true;
+    const writable = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        if (first) {
+          first = false;
+          await gate.promise;
+        }
+        chunks.push(new TextDecoder().decode(chunk));
+      },
+    });
+    const port = {
+      open: vi.fn(async () => {}),
+      setSignals: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      writable,
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+    } as unknown as SerialPort;
+    const t = new WebSerialTransport({ requestPort: async () => port });
+    await t.connect();
+
+    const inFlight = t.sendLine('POS 1 0 10 10');
+    const queuedA = t.sendLine('POS 2 0 20 20');
+    const queuedB = t.sendLine('RAW 1 5 5');
+    const rejA = expect(queuedA).rejects.toThrow(/Preempted by STOP/);
+    const rejB = expect(queuedB).rejects.toThrow(/Preempted by STOP/);
+    const stop = t.sendLine('stop 1');
+    await rejA;
+    await rejB;
+    gate.release();
+    await inFlight;
+    await stop;
+    expect(chunks).toEqual(['POS 1 0 10 10\n', 'stop 1\n']);
+    await t.disconnect();
+  });
+
+  it('rejects queued writes when the session ends', async () => {
+    const gate = deferred();
+    const writable = new WritableStream<Uint8Array>({
+      async write() {
+        await gate.promise;
+      },
+    });
+    const port = {
+      open: vi.fn(async () => {}),
+      setSignals: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      writable,
+      readable: new ReadableStream<Uint8Array>({ start() {} }),
+    } as unknown as SerialPort;
+    const t = new WebSerialTransport({ requestPort: async () => port });
+    await t.connect();
+    void t.sendLine('POS 1 0 1 1').catch(() => undefined);
+    const queued = t.sendLine('POS 2 0 2 2');
+    const rej = expect(queued).rejects.toThrow(/disconnected/i);
+    const d = t.disconnect();
+    await rej;
+    gate.release();
+    await d;
   });
 });

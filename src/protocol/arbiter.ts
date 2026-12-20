@@ -134,7 +134,12 @@ interface PendingTune {
 interface NodeSlot {
   inFlight: PendingTune | null;
   queue: PendingTune[];
+  /** An early-cancelled (non-STOP) in-flight tune whose hub reply is still owed; blocks the next send. */
+  draining: { cmd: TuneCmd; timer: ReturnType<typeof setTimeout> } | null;
 }
+
+/** until_stop: swallow any reply; timeout_only (after a STOP reply): swallow only TIMEOUT; any: swallow once. */
+type StaleMode = 'until_stop' | 'timeout_only' | 'any';
 
 interface StopWait {
   target: 'ALL' | NodeId;
@@ -148,6 +153,8 @@ interface StopWait {
 interface PendingCal {
   id: NodeId;
   cmd: CalCmd;
+  axis?: CalAxis;
+  point?: number;
   timer: ReturnType<typeof setTimeout> | null;
   resolve: (o: CalOutcome) => void;
 }
@@ -166,6 +173,8 @@ interface JogState {
   id: NodeId;
   axis: CalAxis;
   pwm: number;
+  /** A jog write is outstanding; the stream never queues overlapping writes. */
+  sending: boolean;
   timer: ReturnType<typeof setInterval>;
 }
 
@@ -197,6 +206,14 @@ function reqFinite(name: string, v: number): void {
   }
 }
 
+/** Finite AND representable as a 32-bit float (the firmware's parseF() rejects values that become +/-Inf). */
+function reqFloat32(name: string, v: number): void {
+  reqFinite(name, v);
+  if (!Number.isFinite(Math.fround(v))) {
+    throw new ArbiterError('INVALID_ARGUMENT', `${name} overflows 32-bit float`);
+  }
+}
+
 function reqIntRange(name: string, v: number, lo: number, hi: number): void {
   if (!Number.isInteger(v) || v < lo || v > hi) {
     throw new ArbiterError('INVALID_ARGUMENT', `${name} must be an integer ${lo}..${hi}`);
@@ -211,7 +228,10 @@ export class CommandArbiter {
   private readonly errCbs = new Set<(e: Error) => void>();
   private readonly onlineNodes = new Set<NodeId>();
   private readonly slots = new Map<NodeId, NodeSlot>();
-  private stale: Array<{ id: NodeId; cmd: TuneCmd; at: number }> = [];
+  private stale: Array<{ id: NodeId; cmd: TuneCmd; at: number; mode: StaleMode }> = [];
+  private staleStops: Array<{ id: NodeId; at: number }> = [];
+  private resetting = false;
+  private jogGen = 0;
   private stops: StopWait[] = [];
   private readonly cals = new Map<string, PendingCal>();
   private jog: JogState | null = null;
@@ -267,6 +287,9 @@ export class CommandArbiter {
   /** Explicit opt-in for POS/RAW/MODE PID|RAW/jog/nudge. Never done implicitly, never replays setpoints. */
   armMotion(): void {
     this.requireConnected();
+    if (this.stops.length > 0) {
+      throw new ArbiterError('BUSY', 'cannot arm motion while an emergency stop is pending');
+    }
     if (this.p2Timer === null) {
       this.p2Timer = setInterval(() => this.flushP2(), TIMING.POS_FLUSH_MS);
     }
@@ -279,15 +302,29 @@ export class CommandArbiter {
     await this.stopJog();
   }
 
-  private setArm(s: ArmState): void {
+  /** Commits the arm state. Returns true if it changed; listeners run only when `notify` is true. */
+  private setArm(s: ArmState, notify = true): boolean {
     if (s === 'DISARMED') {
+      this.jogGen++; // invalidate any startJog() that is suspended on an await
       if (this.p2Timer !== null) clearInterval(this.p2Timer);
       this.p2Timer = null;
       this.p2.clear();
     }
-    if (this.arm === s) return;
+    if (this.arm === s) return false;
     this.arm = s;
-    for (const cb of [...this.armCbs]) cb(s);
+    if (notify) this.notifyArm(s);
+    return true;
+  }
+
+  /** Listener errors are isolated so they can never abort a safety path. */
+  private notifyArm(s: ArmState): void {
+    for (const cb of [...this.armCbs]) {
+      try {
+        cb(s);
+      } catch {
+        /* isolate subscriber error */
+      }
+    }
   }
 
   private requireConnected(): void {
@@ -309,19 +346,34 @@ export class CommandArbiter {
   }
 
   private resetAll(): void {
-    this.stopJogLocal();
-    this.setArm('DISARMED');
-    this.cancelSg();
-    this.purgeAllTunes('DISCONNECTED', false);
-    for (const w of [...this.stops]) this.settleStop(w, 'DISCONNECTED');
-    for (const pc of [...this.cals.values()]) this.resolveCal(pc, 'DISCONNECTED');
-    this.stale = [];
-    this.onlineNodes.clear();
+    this.resetting = true; // no queue pumping while state is being torn down
+    let armChanged = false;
+    try {
+      this.stopJogLocal();
+      armChanged = this.setArm('DISARMED', false);
+      const sg = this.sg;
+      if (sg) this.endSg(sg, 'CANCELLED');
+      this.purgeTunes('ALL', 'DISCONNECTED', false);
+      for (const w of [...this.stops]) this.settleStop(w, 'DISCONNECTED');
+      for (const pc of [...this.cals.values()]) this.resolveCal(pc, 'DISCONNECTED');
+      this.stale = [];
+      this.staleStops = [];
+      this.onlineNodes.clear();
+    } finally {
+      this.resetting = false;
+    }
+    if (armChanged) this.notifyArm('DISARMED');
   }
 
   private report(e: unknown): void {
     const err = e instanceof Error ? e : new Error(String(e));
-    for (const cb of [...this.errCbs]) cb(err);
+    for (const cb of [...this.errCbs]) {
+      try {
+        cb(err);
+      } catch {
+        /* isolate subscriber error */
+      }
+    }
   }
 
   // ---- incoming ---------------------------------------------------------------------------
@@ -354,7 +406,7 @@ export class CommandArbiter {
     if (!v.ok) throw new ArbiterError('INVALID_ARGUMENT', `invalid line: ${v.reason}`);
     let slot = this.slots.get(id);
     if (!slot) {
-      slot = { inFlight: null, queue: [] };
+      slot = { inFlight: null, queue: [], draining: null };
       this.slots.set(id, slot);
     }
     if (slot.queue.length >= MAX_QUEUED_TUNES_PER_NODE) {
@@ -372,51 +424,105 @@ export class CommandArbiter {
   }
 
   private pumpSlot(id: NodeId): void {
+    if (this.resetting) return;
     const slot = this.slots.get(id);
-    if (!slot || slot.inFlight || slot.queue.length === 0) return;
-    const p = slot.queue.shift() as PendingTune;
-    slot.inFlight = p;
-    p.sent = true;
-    p.timer = setTimeout(() => this.finishTune(p, 'TIMEOUT', 'host'), p.timeoutMs);
-    this.transport.sendLine(p.line).catch((e) => this.finishTune(p, 'WRITE_ERROR', 'host', undefined, errMsg(e)));
+    if (!slot || slot.inFlight || slot.draining) return;
+    while (slot.queue.length > 0) {
+      const p = slot.queue.shift() as PendingTune;
+      if (p.done) continue; // cancelled while queued: never transmit it
+      slot.inFlight = p;
+      p.sent = true;
+      p.timer = setTimeout(() => this.finishTune(p, 'TIMEOUT', 'host'), p.timeoutMs);
+      this.transport.sendLine(p.line).catch((e) => this.finishTune(p, 'WRITE_ERROR', 'host', undefined, errMsg(e)));
+      return;
+    }
   }
 
+  /**
+   * Resolves a tune. `holdDrain` is used when an already-sent tune is abandoned WITHOUT a STOP (e.g. an
+   * SGZERO/SAVE sequence cancelled): its hub reply is still owed, so the slot stays blocked until that
+   * reply arrives (or a host deadline passes) and it can never be mistaken for a newer tune's reply.
+   */
   private finishTune(
     p: PendingTune,
     result: TuneOutcome['result'],
     source: 'hub' | 'host',
     txn?: number,
     error?: string,
+    holdDrain = false,
   ): void {
     if (p.done) return;
     p.done = true;
     if (p.timer !== null) clearTimeout(p.timer);
     p.timer = null;
     const slot = this.slots.get(p.id);
-    if (slot && slot.inFlight === p) {
-      slot.inFlight = null;
-      this.pumpSlot(p.id);
+    if (slot) {
+      if (slot.inFlight === p) {
+        slot.inFlight = null;
+        if (p.sent && source === 'host' && !this.resetting) {
+          if (holdDrain) {
+            const drainMs = p.cmd === 'SAVE' ? TIMING.SAVE_HOST_TIMEOUT_MS : TIMING.TUNE_HOST_TIMEOUT_MS;
+            const cmd = p.cmd;
+            const id = p.id;
+            slot.draining = {
+              cmd,
+              timer: setTimeout(() => {
+                if (slot.draining?.cmd !== cmd) return;
+                slot.draining = null;
+                this.stale.push({ id, cmd, at: Date.now(), mode: 'any' });
+                this.pumpSlot(id);
+              }, drainMs),
+            };
+          } else if (result === 'TIMEOUT' || result === 'PURGED') {
+            this.stale.push({ id: p.id, cmd: p.cmd, at: Date.now(), mode: 'any' });
+            this.pumpSlot(p.id);
+          } else {
+            this.pumpSlot(p.id); // WRITE_ERROR: the frame never left the host
+          }
+        } else if (!this.resetting) {
+          this.pumpSlot(p.id);
+        }
+      } else {
+        const idx = slot.queue.indexOf(p);
+        if (idx >= 0) slot.queue.splice(idx, 1);
+      }
     }
     p.resolve({ id: p.id, cmd: p.cmd, result, confirmed: result === 'ACK' && source === 'hub', txn, source, error });
   }
 
-  /** Resolves every queued / in-flight tune locally. Sent ones may still produce a late hub TIMEOUT. */
-  private purgeAllTunes(result: 'PURGED' | 'DISCONNECTED', markStale: boolean): void {
+  /**
+   * Resolves queued / in-flight tunes locally for one node or all. With `markStale`, sent tunes (and a
+   * draining one) are remembered as `until_stop` so their late hub replies are not mistaken for newer ones.
+   */
+  private purgeTunes(target: 'ALL' | NodeId, result: 'PURGED' | 'DISCONNECTED', markStale: boolean): void {
     const now = Date.now();
     for (const [id, slot] of [...this.slots]) {
+      if (target !== 'ALL' && id !== target) continue;
+      if (slot.draining) {
+        clearTimeout(slot.draining.timer);
+        if (markStale) this.stale.push({ id, cmd: slot.draining.cmd, at: now, mode: 'until_stop' });
+        slot.draining = null;
+      }
       const queued = slot.queue.splice(0);
       const flying = slot.inFlight;
       slot.inFlight = null;
-      if (flying && markStale && !flying.done) this.stale.push({ id, cmd: flying.cmd, at: now });
+      this.slots.delete(id);
+      if (flying && flying.sent && !flying.done && markStale) {
+        this.stale.push({ id, cmd: flying.cmd, at: now, mode: 'until_stop' });
+      }
       for (const p of [...queued, ...(flying ? [flying] : [])]) this.finishTune(p, result, 'host');
     }
-    this.slots.clear();
   }
 
-  private takeStale(id: NodeId, cmd: TuneCmd): boolean {
+  private takeStale(id: NodeId, cmd: TuneCmd, result: TuneResult): boolean {
     const now = Date.now();
     this.stale = this.stale.filter((s) => now - s.at <= TIMING.STALE_TTL_MS);
-    const i = this.stale.findIndex((s) => s.id === id && s.cmd === cmd);
+    const i = this.stale.findIndex(
+      (s) =>
+        s.id === id &&
+        s.cmd === cmd &&
+        (s.mode === 'any' || s.mode === 'until_stop' || (s.mode === 'timeout_only' && result === 'TIMEOUT')),
+    );
     if (i < 0) return false;
     this.stale.splice(i, 1);
     return true;
@@ -424,12 +530,31 @@ export class CommandArbiter {
 
   private onTune(t: TuneLine): void {
     if (t.cmd === 'STOP') {
-      for (const w of [...this.stops]) this.recordStop(w, t);
+      // Once the node has answered a STOP, only a late TIMEOUT of the purged tune can still arrive.
+      for (const s of this.stale) if (s.id === t.id && s.mode === 'until_stop') s.mode = 'timeout_only';
+      const now = Date.now();
+      this.staleStops = this.staleStops.filter((s) => now - s.at <= TIMING.STALE_TTL_MS);
+      const si = this.staleStops.findIndex((s) => s.id === t.id);
+      if (si >= 0) {
+        this.staleStops.splice(si, 1); // reply to a STOP that already timed out on the host
+        return;
+      }
+      // Each STOP reply is consumed by exactly one waiter (FIFO), never fanned out.
+      const w = this.stops.find(
+        (x) => !x.settled && (x.target === 'ALL' || x.target === t.id) && !x.replies.has(t.id),
+      );
+      if (w) this.recordStop(w, t);
       return;
     }
-    // A late hub TIMEOUT for a tune already resolved locally as PURGED must not hit a newer tune.
-    if (t.result === 'TIMEOUT' && this.takeStale(t.id, t.cmd)) return;
-    const p = this.slots.get(t.id)?.inFlight;
+    const slot = this.slots.get(t.id);
+    if (slot?.draining && slot.draining.cmd === t.cmd) {
+      clearTimeout(slot.draining.timer);
+      slot.draining = null;
+      this.pumpSlot(t.id);
+      return;
+    }
+    if (this.takeStale(t.id, t.cmd, t.result)) return;
+    const p = slot?.inFlight;
     if (p && !p.done && p.cmd === t.cmd) this.finishTune(p, t.result, 'hub', t.txn);
   }
 
@@ -441,21 +566,30 @@ export class CommandArbiter {
    */
   emergencyStop(target: 'ALL' | NodeId = 'ALL'): Promise<StopResult> {
     if (target !== 'ALL') reqNodeId(target);
-    // Purge everything first so nothing queued can run after (or ahead of) the STOP.
+    // Internal state first, with NO external callbacks: a throwing listener must never delay the STOP.
     this.stopJogLocal();
-    this.purgeAllTunes('PURGED', true);
-    this.cancelSg();
-    for (const pc of [...this.cals.values()]) this.resolveCal(pc, 'PURGED');
-    this.setArm('DISARMED');
+    this.purgeTunes(target, 'PURGED', true);
+    if (this.sg && (target === 'ALL' || this.sg.id === target)) this.cancelSg();
+    for (const pc of [...this.cals.values()]) {
+      if (target === 'ALL' || pc.id === target) this.resolveCal(pc, 'PURGED');
+    }
+    const armChanged = this.setArm('DISARMED', false);
     const expected = target === 'ALL' ? this.getOnlineNodes() : [target];
-    return new Promise<StopResult>((resolve) => {
+    const result = new Promise<StopResult>((resolve) => {
       const w: StopWait = { target, expected, replies: new Map(), timer: null, settled: false, resolve };
       this.stops.push(w);
-      w.timer = setTimeout(() => this.settleStop(w, 'TIMEOUT'), TIMING.STOP_HOST_TIMEOUT_MS);
+      w.timer = setTimeout(() => {
+        // Replies to this STOP may still arrive later; remember them so they are not given to a newer STOP.
+        const now = Date.now();
+        for (const id of w.expected) if (!w.replies.has(id)) this.staleStops.push({ id, at: now });
+        this.settleStop(w, 'TIMEOUT');
+      }, TIMING.STOP_HOST_TIMEOUT_MS);
       this.transport
         .sendLine(target === 'ALL' ? 'STOP' : `STOP ${target}`)
         .catch((e) => this.settleStop(w, 'WRITE_ERROR', errMsg(e)));
     });
+    if (armChanged) this.notifyArm('DISARMED'); // only after STOP has been handed to the transport
+    return result;
   }
 
   private recordStop(w: StopWait, t: TuneLine): void {
@@ -473,12 +607,14 @@ export class CommandArbiter {
     const nodes: Record<number, TuneResult> = {};
     for (const [id, r] of w.replies) nodes[id] = r;
     const results = w.expected.map((id) => w.replies.get(id));
-    const allAck = w.expected.length > 0 && results.every((r) => r === 'ACK');
+    // Every expected node must ACK, and no recorded reply (even from an unexpected node) may be non-ACK.
+    const allRepliesAck = [...w.replies.values()].every((r) => r === 'ACK');
+    const allAck = w.expected.length > 0 && results.every((r) => r === 'ACK') && allRepliesAck;
     let outcome: StopResult['outcome'];
     if (forced === 'WRITE_ERROR' || forced === 'DISCONNECTED') outcome = forced;
     else if (w.expected.length === 0) outcome = 'NO_ONLINE_NODES';
     else if (allAck) outcome = 'ACK';
-    else if (results.includes('REJECTED')) outcome = 'REJECTED';
+    else if (results.includes('REJECTED') || [...w.replies.values()].includes('REJECTED')) outcome = 'REJECTED';
     else outcome = 'TIMEOUT';
     w.resolve({
       target: w.target,
@@ -509,7 +645,13 @@ export class CommandArbiter {
     if (!(min >= 0 && min <= max && max <= 1000)) {
       throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min <= max <= 1000');
     }
-    return this.submitTune(id, 'PWM', `PWM ${id} ${axis} ${fmt(min)} ${fmt(max)}`);
+    // Validate what is actually sent: 4-decimal rounding must not break the ordering on the hub.
+    const sMin = fmt(min);
+    const sMax = fmt(max);
+    if (!(Math.fround(Number(sMin)) <= Math.fround(Number(sMax)))) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min <= max <= 1000 after wire rounding');
+    }
+    return this.submitTune(id, 'PWM', `PWM ${id} ${axis} ${sMin} ${sMax}`);
   }
 
   lim(id: NodeId, axis: CalAxis, minDeg: number, maxDeg: number): Promise<TuneOutcome> {
@@ -519,7 +661,13 @@ export class CommandArbiter {
     if (!(minDeg >= 0 && minDeg < maxDeg && maxDeg <= 115)) {
       throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min < max <= 115');
     }
-    return this.submitTune(id, 'LIM', `LIM ${id} ${axis} ${fmt(minDeg)} ${fmt(maxDeg)}`);
+    // Validate what is actually sent: 10 vs 10.00001 both format as "10" and the hub requires min < max.
+    const sMin = fmt(minDeg);
+    const sMax = fmt(maxDeg);
+    if (!(Math.fround(Number(sMin)) < Math.fround(Number(sMax)))) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min < max <= 115 after wire rounding');
+    }
+    return this.submitTune(id, 'LIM', `LIM ${id} ${axis} ${sMin} ${sMax}`);
   }
 
   stall(id: NodeId, axis: CalAxis, pwm: number, ms: number): Promise<TuneOutcome> {
@@ -557,7 +705,8 @@ export class CommandArbiter {
     this.requireConnected();
     if (mode !== 'IDLE') this.requireArmed();
     else {
-      this.stopJogLocal();
+      // Only stop a jog that belongs to the node being idled; another node's jog must keep running.
+      if (target === 'ALL' || this.jog?.id === target) this.stopJogLocal();
       for (const k of [...this.p2.keys()]) {
         if (target === 'ALL' || k.endsWith(`:${target}`)) this.p2.delete(k);
       }
@@ -598,7 +747,7 @@ export class CommandArbiter {
   pos(id: NodeId, sg90Deg: number, mcpDeg: number, pipDeg: number, maxPwm?: number): void {
     this.requireArmed();
     reqNodeId(id);
-    reqFinite('sg90', sg90Deg);
+    reqFloat32('sg90', sg90Deg);
     reqFinite('mcp', mcpDeg);
     reqFinite('pip', pipDeg);
     let line = `POS ${id} ${fmt(sg90Deg)} ${fmt(clamp(mcpDeg, 0, 115))} ${fmt(clamp(pipDeg, 0, 115))}`;
@@ -624,19 +773,29 @@ export class CommandArbiter {
     if (this.arm !== 'ARMED' || !this.transport.isConnected()) return;
     for (const [key, line] of [...this.p2]) {
       this.p2.delete(key);
-      this.transport.sendLine(line).catch((e) => this.report(e));
+      this.transport.sendLine(line).catch((e) => {
+        // A write that fails after disarm / disconnect (e.g. preempted by STOP) is expected, not an error.
+        if (this.arm === 'ARMED' && this.transport.isConnected()) this.report(e);
+      });
     }
   }
 
   // ---- P1: calibration --------------------------------------------------------------------------
 
-  private submitCal(id: NodeId, cmd: CalCmd, line: string, timeoutMs: number): Promise<CalOutcome> {
+  private submitCal(
+    id: NodeId,
+    cmd: CalCmd,
+    line: string,
+    timeoutMs: number,
+    axis?: CalAxis,
+    point?: number,
+  ): Promise<CalOutcome> {
     reqNodeId(id);
     this.requireConnected();
     const key = `${id}:${cmd}`;
     if (this.cals.has(key)) throw new ArbiterError('BUSY', `CAL ${cmd} for node ${id} is already pending`);
     return new Promise<CalOutcome>((resolve) => {
-      const pc: PendingCal = { id, cmd, timer: null, resolve };
+      const pc: PendingCal = { id, cmd, axis, point, timer: null, resolve };
       pc.timer = setTimeout(() => this.resolveCal(pc, 'TIMEOUT'), timeoutMs);
       this.cals.set(key, pc);
       this.transport.sendLine(line).catch((e) => this.resolveCal(pc, 'WRITE_ERROR', undefined, errMsg(e)));
@@ -654,14 +813,19 @@ export class CommandArbiter {
   }
 
   private onCal(c: CalLine): void {
+    if (c.cmd === 'STREAM') return; // periodic stream frames never answer a request
     const pc = this.cals.get(`${c.id}:${c.cmd}`);
-    if (pc) this.resolveCal(pc, c.status, c);
+    if (!pc) return;
+    // A late reply for another axis, or for another CAP slot, must not confirm this request.
+    if (pc.axis !== undefined && c.axis !== pc.axis) return;
+    if (pc.point !== undefined && c.status === 'CAL_OK' && c.point !== pc.point) return;
+    this.resolveCal(pc, c.status, c);
   }
 
   /** Resolves on @CAL cmd=ENTER: ok only for CAL_OK (ERR_BAD_STATE when latched, TIMEOUT if silent). */
   calEnter(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
     reqAxis(axis);
-    return this.submitCal(id, 'ENTER', `CAL ENTER ${id} ${axis}`, TIMING.CAL_TIMEOUT_MS);
+    return this.submitCal(id, 'ENTER', `CAL ENTER ${id} ${axis}`, TIMING.CAL_TIMEOUT_MS, axis);
   }
 
   /** Confirms ONLY on @CAL cmd=EXIT status=CAL_OK. */
@@ -676,7 +840,7 @@ export class CommandArbiter {
     if (pwm === 0) throw new ArbiterError('INVALID_ARGUMENT', 'NUDGE pwm must not be 0');
     reqIntRange('ms', ms, 1, 1000);
     this.requireArmed();
-    return this.submitCal(id, 'NUDGE', `CAL NUDGE ${id} ${axis} ${pwm} ${ms}`, TIMING.CAL_TIMEOUT_MS);
+    return this.submitCal(id, 'NUDGE', `CAL NUDGE ${id} ${axis} ${pwm} ${ms}`, TIMING.CAL_TIMEOUT_MS, axis);
   }
 
   calCap(id: NodeId, axis: CalAxis, angleDeg: 0 | 45 | 90 | 115): Promise<CalOutcome> {
@@ -684,13 +848,14 @@ export class CommandArbiter {
     if (![0, 45, 90, 115].includes(angleDeg)) {
       throw new ArbiterError('INVALID_ARGUMENT', 'CAP angle must be 0, 45, 90 or 115');
     }
-    return this.submitCal(id, 'CAP', `CAL CAP ${id} ${axis} ${angleDeg}`, TIMING.CAL_TIMEOUT_MS);
+    const point = [0, 45, 90, 115].indexOf(angleDeg);
+    return this.submitCal(id, 'CAP', `CAL CAP ${id} ${axis} ${angleDeg}`, TIMING.CAL_TIMEOUT_MS, axis, point);
   }
 
   /** CAL SAVE writes NVS, so it gets the longer 2500 ms window. */
   calSave(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
     reqAxis(axis);
-    return this.submitCal(id, 'SAVE', `CAL SAVE ${id} ${axis}`, TIMING.CAL_SAVE_TIMEOUT_MS);
+    return this.submitCal(id, 'SAVE', `CAL SAVE ${id} ${axis}`, TIMING.CAL_SAVE_TIMEOUT_MS, axis);
   }
 
   // ---- CAL JOG: hold-to-jog stream ----------------------------------------------------------------
@@ -707,41 +872,69 @@ export class CommandArbiter {
     this.requireConnected();
     this.requireArmed();
     if (pwm === 0) return this.stopJog();
-    if (this.jog && (this.jog.id !== id || this.jog.axis !== axis)) await this.stopJog();
+    const prev = this.jog;
+    if (prev && (prev.id !== id || prev.axis !== axis)) {
+      // Retarget: release the previous jog, then re-validate because we suspended on an await.
+      clearInterval(prev.timer);
+      this.jog = null;
+      const gen = ++this.jogGen;
+      await this.transport.sendLine(`CAL JOG ${prev.id} ${prev.axis} 0`);
+      this.requireConnected();
+      this.requireArmed();
+      if (this.jogGen !== gen) return; // E-STOP / disarm / stopJog / disconnect happened meanwhile
+    }
     if (this.jog) {
       this.jog.pwm = pwm;
       return;
     }
+    const gen = ++this.jogGen;
     const j: JogState = {
-      id, axis, pwm,
+      id, axis, pwm, sending: true,
       timer: setInterval(() => {
-        if (this.jog !== j) return;
-        this.transport.sendLine(`CAL JOG ${j.id} ${j.axis} ${j.pwm}`).catch((e) => {
-          this.stopJogLocal();
-          this.report(e);
-        });
+        // One outstanding write at a time: a stalled writer must not pile up jog frames ahead of a STOP.
+        if (this.jog !== j || this.arm !== 'ARMED' || !this.transport.isConnected() || j.sending) return;
+        j.sending = true;
+        this.transport
+          .sendLine(`CAL JOG ${j.id} ${j.axis} ${j.pwm}`)
+          .catch((e) => {
+            if (this.jog === j) {
+              this.stopJogLocal();
+              this.report(e);
+            }
+          })
+          .finally(() => {
+            j.sending = false;
+          });
       }, TIMING.JOG_STREAM_MS),
     };
     this.jog = j;
     try {
       await this.transport.sendLine(`CAL JOG ${id} ${axis} ${pwm}`);
+      if (this.jog === j && (this.jogGen !== gen || this.arm !== 'ARMED' || !this.transport.isConnected())) {
+        this.stopJogLocal();
+      }
     } catch (e) {
       if (this.jog === j) this.stopJogLocal();
       throw e;
+    } finally {
+      j.sending = false;
     }
   }
 
   /** Release / blur: sends `CAL JOG ... 0` ONLY if a jog is currently active. */
   async stopJog(): Promise<void> {
+    this.jogGen++; // also cancels a startJog() that is suspended on a retarget
     const j = this.jog;
     if (!j) return;
-    this.stopJogLocal();
+    clearInterval(j.timer);
+    this.jog = null;
     await this.transport.sendLine(`CAL JOG ${j.id} ${j.axis} 0`);
   }
 
   private stopJogLocal(): void {
     if (this.jog) clearInterval(this.jog.timer);
     this.jog = null;
+    this.jogGen++;
   }
 
   // ---- target node / axis ---------------------------------------------------------------------------
@@ -844,7 +1037,10 @@ export class CommandArbiter {
   private cancelSg(): void {
     const sg = this.sg;
     if (!sg) return;
-    if (sg.current && !sg.current.done) this.finishTune(sg.current, 'PURGED', 'host');
+    // Without a STOP the abandoned command is still live on the hub: hold the slot until its reply drains.
+    if (sg.current && !sg.current.done) {
+      this.finishTune(sg.current, 'PURGED', 'host', undefined, undefined, !this.resetting);
+    }
     this.endSg(sg, 'CANCELLED');
   }
 }

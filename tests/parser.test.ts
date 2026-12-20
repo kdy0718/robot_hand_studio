@@ -164,3 +164,35 @@ describe('status flags', () => {
   });
 });
 
+
+describe('extras fidelity', () => {
+  it('preserves mixed-case unknown keys verbatim while known keys stay case-insensitive', () => {
+    const p = parseLine('@TUNE ID=1 Cmd=PID TXN=42 Result=ACK NewKey=abc futureKEY=7');
+    if (p.kind !== 'tune') throw new Error('expected tune');
+    expect(p).toMatchObject({ id: 1, cmd: 'PID', txn: 42, result: 'ACK' });
+    expect(p.extras).toEqual({ NewKey: 'abc', futureKEY: '7' });
+  });
+
+  it('first occurrence wins case-insensitively for duplicate keys', () => {
+    const p = parseLine('@TUNE id=1 cmd=PID txn=42 result=ACK Dup=a dup=b');
+    if (p.kind !== 'tune') throw new Error('expected tune');
+    expect(p.extras).toEqual({ Dup: 'a' });
+  });
+
+  it('stores __proto__ as an own property without touching the prototype', () => {
+    const p = parseLine(TUNE + ' __proto__=val polluted=1');
+    if (p.kind !== 'tune') throw new Error('expected tune');
+    expect(Object.prototype.hasOwnProperty.call(p.extras, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(p.extras, '__proto__')?.value).toBe('val');
+    expect(Object.getPrototypeOf(p.extras)).toBe(Object.prototype);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(p.extras.polluted).toBe('1');
+  });
+
+  it('keeps extras a plain empty object when there are none', () => {
+    const p = parseLine(TELEM);
+    if (p.kind !== 'telem') throw new Error('expected telem');
+    expect(p.extras).toEqual({});
+  });
+});
+

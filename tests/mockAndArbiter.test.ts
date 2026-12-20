@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NodeStore } from '../src/core/nodeStore';
 import { ArbiterError, CommandArbiter } from '../src/protocol/arbiter';
+import { parseLine } from '../src/protocol/parser';
 import { MockHandTransport, type MockHandOptions } from '../src/transport/mockHand';
 import type { ITransport } from '../src/transport/types';
 
@@ -220,11 +221,18 @@ class SilentTransport implements ITransport {
     this.connected = false;
     for (const cb of [...this.stateCbs]) cb(false);
   }
+  /** When set, the next sendLine() waits for this promise before it is recorded (a stalled writer). */
+  gate: Promise<void> | null = null;
   async sendLine(line: string): Promise<void> {
     if (this.failNext) {
       const e = this.failNext;
       this.failNext = null;
       throw e;
+    }
+    if (this.gate) {
+      const g = this.gate;
+      this.gate = null;
+      await g;
     }
     this.sentLines.push(line);
   }
@@ -883,3 +891,413 @@ describe('admin command guard', () => {
     expect(r.mock.hostLines.slice(-4)).toEqual(['STATUS', 'scan', 'HELP', 'REBOOT 1']);
   });
 });
+
+describe('remediation: queue unlinking and stale-reply correlation', () => {
+  it('a queued SGZERO cancelled behind an in-flight tune is never transmitted and the queue keeps working', async () => {
+    const { t, arb } = await silentRig();
+    const blocker = track(arb.pwm(1, 'A', 1, 2)); // occupies the node-1 slot
+    const sg = track(arb.sgzeroAndSave(1, 5)); // SGZERO queues behind it
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toEqual([]);
+    await arb.setTargetNode(1);
+    await arb.setTargetNode(2); // target change cancels the sequence while SGZERO is still queued
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', persisted: false });
+    t.emit('@TUNE id=1 cmd=PWM txn=1 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(blocker.value?.result).toBe('ACK');
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO') || l.startsWith('SAVE'))).toEqual([]);
+    const next = track(arb.clrstall(1, 'A'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines).toContain('CLRSTALL 1 A'); // the slot is not wedged
+    t.emit('@TUNE id=1 cmd=CLRSTALL txn=2 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(next.value?.result).toBe('ACK');
+  });
+
+  it('a queued SGZERO that times out never wedges the slot', async () => {
+    const { t, arb } = await silentRig();
+    void arb.pwm(1, 'A', 1, 2);
+    const sg = track(arb.sgzeroAndSave(1, 5));
+    await vi.advanceTimersByTimeAsync(2010); // the blocker's host timeout frees the slot first
+    expect(t.sentLines).toContain('SGZERO 1 5');
+    await vi.advanceTimersByTimeAsync(4100);
+    expect(sg.value).toMatchObject({ outcome: 'SGZERO_TIMEOUT' });
+    const next = track(arb.clrstall(1, 'B'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(next.done).toBe(false);
+    expect(t.sentLines).toContain('CLRSTALL 1 B');
+  });
+
+  it('draining: the abandoned SGZERO reply cannot advance a replacement sequence to SAVE', async () => {
+    const { t, arb } = await silentRig();
+    await arb.setTargetNode(1);
+    const old = track(arb.sgzeroAndSave(1, 5));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines).toContain('SGZERO 1 5');
+    await arb.setTargetNode(2); // abandon the in-flight SGZERO without a STOP
+    await vi.advanceTimersByTimeAsync(0);
+    expect(old.value?.outcome).toBe('CANCELLED');
+    await arb.setTargetNode(1);
+    const fresh = track(arb.sgzeroAndSave(1, 6));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toEqual(['SGZERO 1 5']); // held back while draining
+    t.emit('@TUNE id=1 cmd=SGZERO txn=1 result=ACK'); // the reply to the ABANDONED command
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines.filter((l) => l.startsWith('SAVE'))).toEqual([]); // did not advance to SAVE
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toEqual(['SGZERO 1 5', 'SGZERO 1 6']);
+    t.emit('@TUNE id=1 cmd=SGZERO txn=2 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines).toContain('SAVE 1');
+    t.emit('@TUNE id=1 cmd=SAVE txn=3 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.value).toMatchObject({ outcome: 'SAVED', persisted: true });
+  });
+
+  it('draining releases after the host deadline if the abandoned reply never arrives', async () => {
+    const { t, arb } = await silentRig();
+    await arb.setTargetNode(1);
+    void arb.sgzeroAndSave(1, 5);
+    await vi.advanceTimersByTimeAsync(0);
+    await arb.setTargetNode(2);
+    await arb.setTargetNode(1);
+    void arb.sgzeroAndSave(1, 6);
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toHaveLength(2);
+  });
+
+  it('single-node emergencyStop(1) leaves node 2 in-flight tune intact', async () => {
+    const { t, arb } = await silentRig();
+    const n1 = track(arb.pwm(1, 'A', 1, 2));
+    const n2 = track(arb.pwm(2, 'A', 3, 4));
+    void arb.emergencyStop(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(n1.value?.result).toBe('PURGED');
+    expect(n2.done).toBe(false);
+    t.emit('@TUNE id=2 cmd=PWM txn=5 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(n2.value).toMatchObject({ result: 'ACK', confirmed: true });
+  });
+
+  it('after a STOP reply, a late ACK for the purged tune is swallowed only until the reply, then TIMEOUT-only', async () => {
+    const { t, arb } = await silentRig();
+    void arb.pwm(1, 'A', 1, 2);
+    const stop = track(arb.emergencyStop(1));
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stop.value?.confirmed).toBe(true);
+    const fresh = track(arb.pwm(1, 'A', 3, 4));
+    t.emit('@TUNE id=1 cmd=PWM txn=2 result=ACK'); // legitimate reply to the NEW tune
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.value).toMatchObject({ result: 'ACK', confirmed: true });
+  });
+});
+
+describe('remediation: jog retarget race, listeners and STOP correlation', () => {
+  const nonzeroJogs = (lines: string[]): string[] =>
+    lines.filter((l) => l.startsWith('CAL JOG') && !l.endsWith(' 0'));
+
+  async function retargetRig(): Promise<{ t: SilentTransport; arb: CommandArbiter; start: Promise<void> }> {
+    const { t, arb } = await silentRig();
+    arb.armMotion();
+    await arb.startJog(1, 'A', 100);
+    let release!: () => void;
+    t.gate = new Promise<void>((r) => {
+      release = r;
+    }); // the release frame for the old jog stalls
+    const start = arb.startJog(2, 'A', 100); // retarget: suspends on the release write
+    await vi.advanceTimersByTimeAsync(0);
+    (t as unknown as { release: () => void }).release = release;
+    return { t, arb, start };
+  }
+
+  it.each([
+    ['emergencyStop()', (arb: CommandArbiter) => void arb.emergencyStop()],
+    ['disarmMotion()', (arb: CommandArbiter) => void arb.disarmMotion()],
+    ['stopJog()', (arb: CommandArbiter) => void arb.stopJog()],
+  ])('%s during a retargeting startJog() leaves no new nonzero CAL JOG frames', async (_n, interrupt) => {
+    const { t, arb, start } = await retargetRig();
+    const before = nonzeroJogs(t.sentLines).length;
+    interrupt(arb);
+    (t as unknown as { release: () => void }).release();
+    await start.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(nonzeroJogs(t.sentLines).length).toBe(before);
+    expect(arb.isJogActive()).toBe(false);
+  });
+
+  it('a retarget that is not interrupted still starts the new jog', async () => {
+    const { t, arb, start } = await retargetRig();
+    (t as unknown as { release: () => void }).release();
+    await start;
+    expect(arb.isJogActive()).toBe(true);
+    expect(t.sentLines).toContain('CAL JOG 2 A 100');
+  });
+
+  it('a throwing onArmStateChange listener does not prevent emergencyStop() from sending STOP', async () => {
+    const { t, arb } = await silentRig();
+    arb.armMotion();
+    let calls = 0;
+    arb.onArmStateChange(() => {
+      calls++;
+      throw new Error('listener boom');
+    });
+    const stop = track(arb.emergencyStop());
+    expect(t.sentLines.at(-1)).toBe('STOP');
+    expect(calls).toBeGreaterThan(0);
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    t.emit('@TUNE id=2 cmd=STOP txn=2 result=ACK');
+    t.emit('@TUNE id=3 cmd=STOP txn=3 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stop.value?.confirmed).toBe(true);
+  });
+
+  it('a throwing onError listener does not break a disconnect reset', async () => {
+    const { arb } = await silentRig();
+    arb.onError(() => {
+      throw new Error('err listener boom');
+    });
+    arb.armMotion();
+    await expect(arb.disconnect()).resolves.toBeUndefined();
+    expect(arb.getArmState()).toBe('DISARMED');
+  });
+
+  it('overlapping emergencyStop(1) calls need distinct STOP replies; armMotion() is BUSY meanwhile', async () => {
+    const { t, arb } = await silentRig();
+    const a = track(arb.emergencyStop(1));
+    const b = track(arb.emergencyStop(1));
+    expect(() => arb.armMotion()).toThrow(/pending/);
+    try {
+      arb.armMotion();
+    } catch (e) {
+      expect((e as ArbiterError).code).toBe('BUSY');
+    }
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.value?.confirmed).toBe(true);
+    expect(b.done).toBe(false); // the first reply must not also confirm the second STOP
+    expect(() => arb.armMotion()).toThrow(/pending/);
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.value?.confirmed).toBe(true);
+    expect(() => arb.armMotion()).not.toThrow();
+  });
+
+  it('a late reply to a STOP that timed out is not given to a newer STOP', async () => {
+    const { t, arb } = await silentRig();
+    const a = track(arb.emergencyStop(1));
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(a.value).toMatchObject({ confirmed: false, outcome: 'TIMEOUT' });
+    const b = track(arb.emergencyStop(1));
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK'); // late reply to the first STOP
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.done).toBe(false);
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.value?.confirmed).toBe(true);
+  });
+
+  it('a REJECTED reply from any node keeps STOP ALL unconfirmed', async () => {
+    const { t, arb } = await silentRig();
+    const s = track(arb.emergencyStop());
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    t.emit('@TUNE id=2 cmd=STOP txn=2 result=REJECTED');
+    t.emit('@TUNE id=3 cmd=STOP txn=3 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.value).toMatchObject({ confirmed: false, outcome: 'REJECTED' });
+  });
+});
+
+describe('remediation: CAL correlation, validation and store reset', () => {
+  const calLine = (axis: string, cmd: string, point: number, status = 'CAL_OK', code = 0): string =>
+    `@CAL id=1 axis=${axis} cmd=${cmd} status=${status} code=${code} mask=3 point=${point} plane=0 bx=0 by=0 bz=0 deg=0`;
+
+  it('ignores a wrong-axis @CAL reply and accepts the matching axis', async () => {
+    const { t, arb } = await silentRig();
+    const e = track(arb.calEnter(1, 'B'));
+    t.emit(calLine('A', 'ENTER', 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(e.done).toBe(false);
+    t.emit(calLine('B', 'ENTER', 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(e.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+  });
+
+  it('ignores a wrong-slot CAP CAL_OK but still surfaces a CAP error status', async () => {
+    const { t, arb } = await silentRig();
+    const cap = track(arb.calCap(1, 'A', 45)); // slot 1
+    t.emit(calLine('A', 'CAP', 0)); // late reply for slot 0
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cap.done).toBe(false);
+    t.emit(calLine('A', 'CAP', 1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cap.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+    const cap2 = track(arb.calCap(1, 'A', 90));
+    t.emit(calLine('A', 'CAP', 0, 'ERR_NOT_STOPPED', 1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cap2.value).toMatchObject({ ok: false, status: 'ERR_NOT_STOPPED' });
+  });
+
+  it('STREAM frames never resolve a pending request', async () => {
+    const { t, arb } = await silentRig();
+    const e = track(arb.calEnter(1, 'A'));
+    t.emit(calLine('A', 'STREAM', 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(e.done).toBe(false);
+  });
+
+  it('setMode(1, IDLE) does not cancel node 2 jog; setMode(2, IDLE) does', async () => {
+    const { arb } = await silentRig();
+    arb.armMotion();
+    await arb.startJog(2, 'A', 100);
+    await arb.setMode(1, 'IDLE');
+    expect(arb.isJogActive()).toBe(true);
+    await arb.setMode(2, 'IDLE');
+    expect(arb.isJogActive()).toBe(false);
+  });
+
+  it('rejects float32-overflowing sg90 and lim/pwm values that collapse after wire rounding', async () => {
+    const { arb } = await silentRig();
+    arb.armMotion();
+    expect(() => arb.pos(1, 1e100, 0, 0)).toThrow(ArbiterError);
+    expect(() => arb.pos(1, -1e39, 0, 0)).toThrow(ArbiterError);
+    expect(() => arb.pos(1, 1e30, 0, 0)).not.toThrow();
+    expect(() => arb.lim(1, 'A', 10, 10.00001)).toThrow(ArbiterError);
+    expect(() => arb.lim(1, 'A', 10, 10.0001)).not.toThrow();
+    expect(() => arb.pwm(1, 'A', 5, 4.99999)).toThrow(ArbiterError);
+    expect(() => arb.pwm(1, 'B', 5, 5)).not.toThrow();
+  });
+
+  it('markAllOffline() and online=0 telemetry reset dtMs so the next online frame reports null', () => {
+    const store = new NodeStore();
+    const frame = (online: number): ReturnType<typeof parseLine> =>
+      parseLine(
+        `@TELEM id=1 online=${online} proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 ` +
+          'pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20',
+      );
+    store.ingest(frame(1), 1000);
+    store.ingest(frame(1), 1100);
+    expect(store.get(1)?.dtMs).toBe(100);
+    store.markAllOffline();
+    expect(store.get(1)).toMatchObject({ online: false, dtMs: null, lastTelemMs: null });
+    expect(store.get(1)?.mcp).toBe(0); // last-known values are retained
+    store.ingest(frame(1), 90000);
+    expect(store.get(1)?.dtMs).toBeNull();
+    store.ingest(frame(1), 90100);
+    expect(store.get(1)?.dtMs).toBe(100);
+    store.ingest(frame(0), 90200);
+    expect(store.get(1)).toMatchObject({ online: false, dtMs: null, lastTelemMs: null });
+    store.ingest(frame(1), 99999);
+    expect(store.get(1)?.dtMs).toBeNull();
+  });
+});
+
+describe('remediation: mock hub contract alignment', () => {
+  it('converges when POS is sent before MODE 1 PID (the setpoint is preserved)', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    r.arb.pos(1, 20, 80, 50);
+    await r.advance(100); // POS reaches the hub while the node is still IDLE
+    await r.arb.setMode(1, 'PID');
+    await r.advance(2000);
+    const n = r.mock.getNode(1);
+    expect(n?.pos[0]).toBeGreaterThan(75);
+    expect(n?.pos[1]).toBeGreaterThan(45);
+    expect(n?.sg90).toBeGreaterThan(18);
+  });
+
+  it('does not slew sg90 while IDLE', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    r.arb.pos(1, 40, 0, 0);
+    await r.advance(1000);
+    expect(r.mock.getNode(1)?.sg90).toBe(0);
+  });
+
+  it('rejects CAL CAP while the axis is moving (ERR_NOT_STOPPED)', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    await r.arb.startJog(1, 'A', 300);
+    await r.advance(20);
+    const cap = track(r.arb.calCap(1, 'A', 0));
+    await r.advance(20);
+    expect(cap.value).toMatchObject({ ok: false, status: 'ERR_NOT_STOPPED' });
+    expect(r.mock.getNode(1)?.calMask).toBe(0);
+  });
+
+  it('accepts CAL CAP when stopped and only sets the mask after the capture completes', async () => {
+    const r = await rig();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    const cap = track(r.arb.calCap(1, 'A', 45));
+    await r.advance(20);
+    expect(r.mock.getNode(1)?.calMask).toBe(0); // not captured yet
+    await r.advance(100);
+    expect(cap.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+    expect(r.mock.getNode(1)?.calMask).toBe(2);
+  });
+
+  it('CAL EXIT cancels a pending CAP and a pending NUDGE (no late CAL_OK)', async () => {
+    const r = await rig();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    void r.arb.calCap(1, 'A', 45);
+    await r.advance(20);
+    const exit = track(r.arb.calExit(1));
+    await r.advance(300);
+    expect(exit.value?.ok).toBe(true);
+    expect(r.mock.getNode(1)?.calMask).toBe(0);
+    expect(r.lines.filter((l) => /cmd=CAP status=CAL_OK/.test(l))).toEqual([]);
+
+    const r2 = await rig();
+    r2.arb.armMotion();
+    void r2.arb.calEnter(1, 'A');
+    await r2.advance(100);
+    void r2.arb.calNudge(1, 'A', 200, 100);
+    await r2.advance(20);
+    void r2.arb.calExit(1);
+    await r2.advance(300);
+    expect(r2.lines.filter((l) => /cmd=NUDGE status=CAL_OK/.test(l))).toEqual([]);
+    expect(r2.mock.getNode(1)?.calBusy).toBe(false);
+  });
+
+  it('STOP cancels a pending CAL SAVE', async () => {
+    const r = await rig();
+    await r.advance(150);
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    void r.arb.calSave(1, 'A');
+    await r.advance(20);
+    void r.arb.emergencyStop(1);
+    await r.advance(400);
+    expect(r.lines.filter((l) => /cmd=SAVE status=(CAL_OK|ERR_INCOMPLETE)/.test(l))).toEqual([]);
+  });
+
+  it('the 150 ms jog deadman halts the node when stream packets cease without a zero release', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    await r.mock.sendLine('CAL JOG 1 A 300'); // one frame, then silence
+    await r.advance(100);
+    expect(r.mock.getNode(1)?.jogPwm).toBe(300);
+    await r.advance(100); // past the 150 ms deadman
+    expect(r.mock.getNode(1)?.jogPwm).toBe(0);
+    const pos = r.mock.getNode(1)?.pos[0] ?? 0;
+    await r.advance(300);
+    expect(r.mock.getNode(1)?.pos[0]).toBe(pos);
+  });
+
+  it('a second NUDGE while one is in progress is refused with ERR_NOT_STOPPED', async () => {
+    const r = await rig();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    await r.mock.sendLine('CAL NUDGE 1 A 200 100');
+    await r.mock.sendLine('CAL NUDGE 1 A 200 100');
+    expect(r.lines.some((l) => /cmd=NUDGE status=ERR_NOT_STOPPED code=1 /.test(l))).toBe(true);
+  });
+});
+

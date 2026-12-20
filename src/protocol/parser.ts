@@ -1,4 +1,4 @@
-// Tolerant Protocol P1 line parser (docs/protocol_p1_contract.md sections 2-3).
+﻿// Tolerant Protocol P1 line parser (docs/protocol_p1_contract.md sections 2-3).
 // Never throws: malformed @TELEM/@CAL/@TUNE lines yield a structured `malformed` result.
 
 import {
@@ -20,20 +20,33 @@ import {
   type TuneResult,
 } from './types';
 
-type Fields = Map<string, string>;
+interface RawField {
+  rawKey: string;
+  value: string;
+}
 
-/** Split on spaces/tabs and keep `key=value` tokens; first occurrence wins; others ignored. */
-export function tokenizeFields(body: string): Fields {
+/** Internal view: keyed by lower-cased key, keeping the original key spelling for extras. */
+type Fields = Map<string, RawField>;
+
+/** Split on spaces/tabs and keep `key=value` tokens; first occurrence (case-insensitive) wins. */
+function tokenizeRawFields(body: string): Fields {
   const fields: Fields = new Map();
   for (const tok of body.split(/[ \t]+/)) {
     if (tok.length === 0) continue;
     const eq = tok.indexOf('=');
     if (eq <= 0) continue; // ignore tokens that are not key=value
-    const key = tok.slice(0, eq).toLowerCase();
-    const value = tok.slice(eq + 1);
-    if (!fields.has(key)) fields.set(key, value);
+    const rawKey = tok.slice(0, eq);
+    const key = rawKey.toLowerCase();
+    if (!fields.has(key)) fields.set(key, { rawKey, value: tok.slice(eq + 1) });
   }
   return fields;
+}
+
+/** Split on spaces/tabs and keep `key=value` tokens (lower-cased keys); first occurrence wins. */
+export function tokenizeFields(body: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [k, f] of tokenizeRawFields(body)) out.set(k, f.value);
+  return out;
 }
 
 class FieldError extends Error {}
@@ -42,7 +55,7 @@ const DEC_INT = /^[+-]?\d+$/;
 const DEC_NUM = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 function reqRaw(f: Fields, key: string): string {
-  const v = f.get(key);
+  const v = f.get(key)?.value;
   if (v === undefined || v === '') throw new FieldError(`missing ${key}`);
   return v;
 }
@@ -85,8 +98,10 @@ function reqNodeId(f: Fields): number {
 
 function collectExtras(f: Fields, known: readonly string[]): Record<string, string> {
   const extras: Record<string, string> = {};
-  for (const [k, v] of f) {
-    if (!known.includes(k)) extras[k] = v;
+  for (const [lowerKey, { rawKey, value }] of f) {
+    if (known.includes(lowerKey)) continue;
+    // defineProperty keeps `__proto__` (and friends) as an own data property instead of mutating the prototype.
+    Object.defineProperty(extras, rawKey, { value, enumerable: true, configurable: true, writable: true });
   }
   return extras;
 }
@@ -107,7 +122,7 @@ function malformed(tag: MalformedLine['tag'], err: unknown, raw: string): Malfor
 
 function parseTelem(body: string, raw: string): ParsedLine {
   try {
-    const f = tokenizeFields(body);
+    const f = tokenizeRawFields(body);
     const online = reqInt(f, 'online', 0, 1);
     return {
       kind: 'telem',
@@ -137,7 +152,7 @@ function parseTelem(body: string, raw: string): ParsedLine {
 
 function parseCal(body: string, raw: string): ParsedLine {
   try {
-    const f = tokenizeFields(body);
+    const f = tokenizeRawFields(body);
     const axis = reqRaw(f, 'axis').toUpperCase();
     if (axis !== 'A' && axis !== 'B') throw new FieldError('bad axis');
     const cmd = reqRaw(f, 'cmd').toUpperCase();
@@ -170,7 +185,7 @@ function parseCal(body: string, raw: string): ParsedLine {
 
 function parseTune(body: string, raw: string): ParsedLine {
   try {
-    const f = tokenizeFields(body);
+    const f = tokenizeRawFields(body);
     const cmd = reqRaw(f, 'cmd').toUpperCase();
     if (!(TUNE_CMDS as readonly string[]).includes(cmd)) throw new FieldError('bad cmd');
     const result = reqRaw(f, 'result').toUpperCase();

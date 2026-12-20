@@ -49,6 +49,10 @@ function solveFourBar(
   cfg: Extract<LinkageConfig, { type: 'four_bar' }>,
 ): number {
   const { aMm: a, r3Mm: r3, r4Mm: r4 } = cfg;
+  // Degenerate / non-physical link lengths: no coupling information, fall back to q4 = q3.
+  if (!Number.isFinite(a) || !Number.isFinite(r3) || !Number.isFinite(r4) || !(r3 > 0) || !(r4 > 0)) {
+    return q3Deg;
+  }
   const q30 = cfg.q3ZeroDeg * DEG;
   const q40 = cfg.q4ZeroDeg * DEG;
 
@@ -66,6 +70,16 @@ function solveFourBar(
   if (!(R > 0) || !Number.isFinite(R) || !Number.isFinite(c1)) return q3Deg;
 
   const arg = clamp(c1 / R, -1, 1);
-  const q4 = Math.atan2(c2, c3) - Math.asin(arg) - q40;
-  return q4 / DEG;
+  const phi = Math.atan2(c2, c3);
+  const asinArg = Math.asin(arg);
+
+  // Assembly branch: pick the asin branch that reproduces q4(0) = 0 for this configuration.
+  const phi0 = Math.atan2(2 * r4 * (a + r3 * Math.cos(q30)), 2 * r3 * r4 * Math.sin(q30));
+  const standardBranch = Math.cos(phi0 - q40) >= 0;
+  if (standardBranch) {
+    const q4 = phi - asinArg - q40;
+    return q4 / DEG;
+  }
+  const raw = phi - (Math.PI - asinArg) - q40;
+  return Math.atan2(Math.sin(raw), Math.cos(raw)) / DEG;
 }

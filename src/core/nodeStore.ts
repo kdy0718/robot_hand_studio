@@ -106,9 +106,15 @@ export class NodeStore {
   applyTelem(t: TelemLine, atMs?: number): NodeState {
     const now = atMs ?? this.clock();
     const n = this.ensure(t.id);
-    // dt is derived from real timestamps (clamped >= 0 for monotonicity); no fixed 10 Hz assumption.
-    n.dtMs = n.lastTelemMs === null ? null : Math.max(0, now - n.lastTelemMs);
-    n.lastTelemMs = n.lastTelemMs === null ? now : Math.max(now, n.lastTelemMs);
+    if (t.online) {
+      // dt is derived from real timestamps (clamped >= 0 for monotonicity); no fixed 10 Hz assumption.
+      n.dtMs = n.lastTelemMs === null ? null : Math.max(0, now - n.lastTelemMs);
+      n.lastTelemMs = n.lastTelemMs === null ? now : Math.max(now, n.lastTelemMs);
+    } else {
+      // An offline node has no fresh cadence; the next online frame must not report a stale gap.
+      n.dtMs = null;
+      n.lastTelemMs = null;
+    }
     n.online = t.online;
     n.proto = t.proto;
     n.fw = t.fw;
@@ -148,6 +154,8 @@ export class NodeStore {
   markAllOffline(): void {
     for (const n of this.nodes.values()) {
       n.online = false;
+      n.lastTelemMs = null;
+      n.dtMs = null;
       this.emit(n);
     }
   }

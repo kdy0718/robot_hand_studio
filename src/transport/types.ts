@@ -40,10 +40,16 @@ export function validateOutgoingLine(line: string): LineValidation {
   return { ok: true };
 }
 
-/** Incremental line splitter: handles CR, LF, CRLF and keeps partial frames buffered. */
+/** Upper bound for one received (unterminated) frame; longer frames are discarded up to the next CR/LF. */
+export const MAX_INCOMING_LINE_CHARS = 4096;
+
+/** Incremental line splitter: handles CR, LF, CRLF and keeps partial frames buffered (bounded). */
 export class LineSplitter {
   private buf = '';
   private lastWasCR = false;
+  private overflowing = false;
+
+  constructor(private readonly maxLen: number = MAX_INCOMING_LINE_CHARS) {}
 
   push(chunk: string): string[] {
     const out: string[] = [];
@@ -53,14 +59,18 @@ export class LineSplitter {
           this.lastWasCR = false; // second half of CRLF
           continue;
         }
-        out.push(this.buf);
-        this.buf = '';
+        this.endFrame(out);
       } else if (ch === '\r') {
-        out.push(this.buf);
-        this.buf = '';
+        this.endFrame(out);
         this.lastWasCR = true;
       } else {
         this.lastWasCR = false;
+        if (this.overflowing) continue; // discard the rest of an oversized frame
+        if (this.buf.length >= this.maxLen) {
+          this.overflowing = true;
+          this.buf = '';
+          continue;
+        }
         this.buf += ch;
       }
     }
@@ -68,8 +78,18 @@ export class LineSplitter {
     return out.filter((l) => l.length > 0);
   }
 
+  private endFrame(out: string[]): void {
+    if (this.overflowing) {
+      this.overflowing = false; // resynchronise: the oversized frame is dropped, not emitted
+    } else {
+      out.push(this.buf);
+    }
+    this.buf = '';
+  }
+
   reset(): void {
     this.buf = '';
     this.lastWasCR = false;
+    this.overflowing = false;
   }
 }

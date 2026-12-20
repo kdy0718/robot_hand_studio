@@ -87,3 +87,28 @@ describe('singularity safety', () => {
     expect(Number.isFinite(solveDipAngleDeg(30, deg))).toBe(true);
   });
 });
+
+describe('four-bar assembly branch and degenerate lengths', () => {
+  const custom: LinkageConfig = {
+    type: 'four_bar', aMm: 32, r3Mm: 7, r4Mm: 7, q3ZeroDeg: 0, q4ZeroDeg: -30,
+  };
+
+  it('custom configuration selects the branch that satisfies q4(0) = 0', () => {
+    expect(Math.abs(solveDipAngleDeg(0, custom))).toBeLessThan(1e-9);
+    expect(solveDipAngleDeg(30, custom)).toBeCloseTo(-14.7676, 3);
+    for (let q3 = -10; q3 <= 115; q3 += 5) expect(Number.isFinite(solveDipAngleDeg(q3, custom))).toBe(true);
+  });
+
+  it('non-positive link lengths fall back to q4 = q3', () => {
+    expect(solveDipAngleDeg(30, { ...G, r3Mm: 0 })).toBe(30);
+    expect(solveDipAngleDeg(30, { ...G, r3Mm: -7 })).toBe(30);
+    expect(solveDipAngleDeg(30, { ...G, r4Mm: 0 })).toBe(30);
+    expect(solveDipAngleDeg(30, { ...G, aMm: Number.NaN })).toBe(30);
+  });
+
+  it('keeps the Gifu default on the standard branch (q4(0) = 0, monotone at the samples)', () => {
+    expect(Math.abs(solveDipAngleDeg(0, G))).toBeLessThan(1e-9);
+    expect(solveDipAngleDeg(45, G)).toBeGreaterThan(solveDipAngleDeg(30, G));
+  });
+});
+

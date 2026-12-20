@@ -66,6 +66,8 @@ export interface NodeSim {
   calValid: [boolean, boolean];
   limMin: [number, number];
   limMax: [number, number];
+  /** A scheduled CAL NUDGE / CAP / SAVE is in progress (a second one is refused with ERR_NOT_STOPPED). */
+  calBusy: boolean;
   sgZero: number;
   savedSgZero: number;
   lastTxn: number;
@@ -308,8 +310,8 @@ export class MockHandTransport implements ITransport {
 
   private physics(n: NodeSim, d: number): void {
     const k = 1 - Math.exp(-d / 150);
-    n.sg90 += (n.sg90Target - n.sg90) * (1 - Math.exp(-d / 100));
     if (n.mode === 'PID') {
+      n.sg90 += (n.sg90Target - n.sg90) * (1 - Math.exp(-d / 100)); // the SG90 only slews while driven
       for (const i of [0, 1] as const) {
         if (n.stall[i]) {
           n.pwm[i] = 0;
@@ -342,6 +344,8 @@ export class MockHandTransport implements ITransport {
     n.jogPwm = 0;
     n.jogUntil = 0;
     n.target = [n.pos[0], n.pos[1]];
+    n.sg90Target = n.sg90;
+    n.calBusy = false; // cancels any pending NUDGE / CAP / SAVE (their timers check enterTok too)
     this.enterTok.set(n.id, (this.enterTok.get(n.id) ?? 0) + 1);
   }
 
@@ -361,7 +365,7 @@ export class MockHandTransport implements ITransport {
           id, mode: 'IDLE', cmd: 'IDLE', latched: false, pos: [0, 0], target: [0, 0], sg90: 0,
           sg90Target: 0, maxPwm: 1000, pwm: [0, 0], raw: [0, 0], stall: [false, false],
           calValid: [true, true], limMin: [SOFT_MIN, SOFT_MIN], limMax: [SOFT_MAX, SOFT_MAX],
-          sgZero: 0, savedSgZero: 0, lastTxn: 0, tuneErr: false, calAxis: 0, calMask: 0,
+          calBusy: false, sgZero: 0, savedSgZero: 0, lastTxn: 0, tuneErr: false, calAxis: 0, calMask: 0,
           calPoint: 0, jogPwm: 0, jogUntil: 0, queue: [], inFlight: null,
         },
       ]),
@@ -493,8 +497,7 @@ export class MockHandTransport implements ITransport {
         this.haltNode(n);
       } else if (!n.latched) {
         if (n.mode === 'CALIB') this.haltNode(n);
-        n.mode = mode;
-        if (mode === 'PID') n.target = [n.pos[0], n.pos[1]];
+        n.mode = mode; // a setpoint configured by POS before MODE PID is preserved
       } // latched: node refuses PID/RAW (stays IDLE + FLAG_FAILSAFE)
     }
     this.emit(`MODE ${tg.label === 'ALL' ? 'ALL' : t[1]} -> ${mode} (node confirms in @TELEM)`);
@@ -787,22 +790,50 @@ export class MockHandTransport implements ITransport {
     if (sub === 'ENTER') return this.calEnter(n, ax);
     if (n.mode !== 'CALIB') return this.emitCal(n, ax, sub, 'ERR_BAD_STATE');
     if (axis !== null) n.calAxis = axis;
+    // Scheduled completions are bound to this token: STOP / CAL EXIT / MODE IDLE bump enterTok and cancel them.
+    const tok = this.enterTok.get(n.id) ?? 0;
+    const alive = (): boolean => (this.enterTok.get(n.id) ?? 0) === tok && n.mode === 'CALIB';
+    const axisMoving = (n.jogPwm !== 0 && this.now < n.jogUntil) || n.pwm[0] !== 0 || n.pwm[1] !== 0;
     if (sub === 'JOG') {
+      if (n.calBusy) return;
       n.jogPwm = clamp(pwm as number, -450, 450);
-      n.jogUntil = this.now + 150; // hold-to-jog deadman
+      n.jogUntil = n.jogPwm === 0 ? 0 : this.now + 150; // hold-to-jog deadman
+      if (n.jogPwm === 0) n.pwm[ax] = 0;
     } else if (sub === 'NUDGE') {
       if (pwm === 0) return this.emitCal(n, ax, 'NUDGE', 'ERR_INCOMPLETE');
+      if (n.calBusy) return this.emitCal(n, ax, 'NUDGE', 'ERR_NOT_STOPPED');
+      const dur = clamp(ms as number, 15, 120);
+      n.calBusy = true;
       n.jogPwm = clamp(pwm as number, -450, 450);
-      n.jogUntil = this.now + clamp(ms as number, 15, 120);
-      this.schedule(clamp(ms as number, 15, 120) + 5, () => this.emitCal(n, ax, 'NUDGE', 'CAL_OK'));
+      n.jogUntil = this.now + dur;
+      this.schedule(dur + 5, () => {
+        if (!alive()) return;
+        n.calBusy = false;
+        n.jogPwm = 0;
+        n.pwm[ax] = 0;
+        this.emitCal(n, ax, 'NUDGE', 'CAL_OK');
+      });
     } else if (sub === 'CAP') {
-      n.calMask |= 1 << slot;
-      n.calPoint = slot;
-      this.schedule(80, () => this.emitCal(n, ax, 'CAP', 'CAL_OK'));
+      // Capture answers only with all axes stopped.
+      if (n.calBusy || axisMoving) return this.emitCal(n, ax, 'CAP', 'ERR_NOT_STOPPED');
+      n.calBusy = true;
+      this.schedule(80, () => {
+        if (!alive()) return;
+        n.calBusy = false;
+        n.calMask |= 1 << slot;
+        n.calPoint = slot;
+        this.emitCal(n, ax, 'CAP', 'CAL_OK');
+      });
     } else if (sub === 'SAVE') {
-      const status: CalStatus = n.calMask === 15 ? 'CAL_OK' : 'ERR_INCOMPLETE';
-      if (status === 'CAL_OK') n.calValid[ax] = true;
-      this.schedule(120, () => this.emitCal(n, ax, 'SAVE', status));
+      if (n.calBusy || axisMoving) return this.emitCal(n, ax, 'SAVE', 'ERR_NOT_STOPPED');
+      n.calBusy = true;
+      this.schedule(120, () => {
+        if (!alive()) return;
+        n.calBusy = false;
+        const status: CalStatus = n.calMask === 15 ? 'CAL_OK' : 'ERR_INCOMPLETE';
+        if (status === 'CAL_OK') n.calValid[ax] = true;
+        this.emitCal(n, ax, 'SAVE', status);
+      });
     }
   }
 
