@@ -1,0 +1,36 @@
+docs/
+  protocol_p1_contract.md
+public/
+  assets/
+    profiles/
+    meshes/
+      common/
+      3f_human/
+      3f_sym120/
+src/
+  transport/
+    ITransport.ts
+    WebSerialTransport.ts
+    MockHandTransport.ts
+  protocol/
+    ProtocolP1.ts
+    CommandArbiter.ts
+  core/
+    NodeStateStore.ts
+    Kinematics.ts
+    VisualInterpolator.ts
+    PoseEngine.ts
+  viewer/
+    DigitalTwin.ts
+    StlLoader.ts
+    GhostTarget.ts
+    PwmStallColormap.ts
+  ui/
+    ControlTable.ts
+    Calibration.ts
+    RealtimeGraph.ts
+    PoseEditor.ts
+    RawCLI.ts
+    EstopBar.ts
+tests/
+  ProtocolP1.test.ts
