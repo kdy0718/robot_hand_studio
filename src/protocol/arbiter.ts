@@ -1,0 +1,850 @@
+// CommandArbiter: mediates every host command over an ITransport (docs/protocol_p1_contract.md).
+// P0 = global E-STOP, P1 = tune / calibration / mode, P2 = continuous POS / RAW (coalesced).
+
+import type { NodeStore } from '../core/nodeStore';
+import { validateOutgoingLine, type ITransport, type Unsubscribe } from '../transport/types';
+import { parseLine } from './parser';
+import {
+  MAX_NODE_ID,
+  MIN_NODE_ID,
+  type CalAxis,
+  type CalCmd,
+  type CalLine,
+  type CalStatus,
+  type NodeId,
+  type TuneCmd,
+  type TuneLine,
+  type TuneResult,
+} from './types';
+
+export type ArmState = 'DISARMED' | 'ARMED';
+
+export type ArbiterErrorCode =
+  | 'INVALID_ARGUMENT'
+  | 'DISARMED'
+  | 'NOT_CONNECTED'
+  | 'BUSY'
+  | 'QUEUE_FULL'
+  | 'ADMIN_BLOCKED'
+  | 'USE_STRUCTURED_API';
+
+export class ArbiterError extends Error {
+  readonly code: ArbiterErrorCode;
+  constructor(code: ArbiterErrorCode, message: string) {
+    super(message);
+    this.name = 'ArbiterError';
+    this.code = code;
+  }
+}
+
+export const TIMING = {
+  POS_FLUSH_MS: 100,
+  JOG_STREAM_MS: 70,
+  /** Host fallbacks sit above the hub deadlines (1500 ms, 2500 ms for SAVE). */
+  TUNE_HOST_TIMEOUT_MS: 2000,
+  SAVE_HOST_TIMEOUT_MS: 3000,
+  STOP_HOST_TIMEOUT_MS: 2000,
+  CAL_TIMEOUT_MS: 800,
+  CAL_SAVE_TIMEOUT_MS: 2500,
+  SG_STAGE_TIMEOUT_MS: 4000,
+  STALE_TTL_MS: 3000,
+} as const;
+
+export const MAX_QUEUED_TUNES_PER_NODE = 8;
+
+/** Admin verbs that must never be reachable from the studio (no credential UI). */
+export const ADMIN_VERBS: readonly string[] = ['WIFI', 'OTA', 'CH', 'SETWIFI', 'SETID', 'SETCH'];
+const STRUCTURED_ONLY: readonly string[] = [
+  'PID', 'PWM', 'LIM', 'STALL', 'DIR', 'SGZERO', 'CLRSTALL', 'SAVE', 'CAL', 'POS', 'RAW', 'MODE', 'STOP',
+];
+
+export function isAdminCommand(line: string): boolean {
+  const verb = line.trim().split(/[ \t]+/)[0]?.toUpperCase() ?? '';
+  return ADMIN_VERBS.includes(verb);
+}
+
+export type HostOutcome = 'WRITE_ERROR' | 'PURGED' | 'DISCONNECTED';
+
+export interface TuneOutcome {
+  id: NodeId;
+  cmd: TuneCmd;
+  result: TuneResult | HostOutcome;
+  /** True only for a hub-reported ACK. */
+  confirmed: boolean;
+  txn?: number;
+  /** 'hub' = from an @TUNE line; 'host' = produced locally (fallback timeout, purge, write error). */
+  source: 'hub' | 'host';
+  error?: string;
+}
+
+export interface StopResult {
+  target: 'ALL' | NodeId;
+  /** True only if every expected node returned @TUNE ... cmd=STOP result=ACK. */
+  confirmed: boolean;
+  outcome: TuneResult | 'WRITE_ERROR' | 'NO_ONLINE_NODES' | 'DISCONNECTED';
+  expected: NodeId[];
+  nodes: Record<number, TuneResult>;
+  error?: string;
+}
+
+export interface CalOutcome {
+  id: NodeId;
+  cmd: CalCmd;
+  ok: boolean;
+  status: CalStatus | 'TIMEOUT' | HostOutcome;
+  line?: CalLine;
+  error?: string;
+}
+
+export type SgOutcome =
+  | 'SAVED'
+  | 'SGZERO_REJECTED'
+  | 'SGZERO_TIMEOUT'
+  | 'SAVE_REJECTED'
+  | 'SAVE_TIMEOUT'
+  | 'WRITE_ERROR'
+  | 'CANCELLED';
+
+export interface SgResult {
+  id: NodeId;
+  deg: number;
+  outcome: SgOutcome;
+  /** True only after SAVE ACK. */
+  persisted: boolean;
+  /** SGZERO took effect in RAM but was not persisted. */
+  ramOnly: boolean;
+  reason?: string;
+}
+
+export interface ArbiterOptions {
+  store?: NodeStore;
+}
+
+interface PendingTune {
+  id: NodeId;
+  cmd: TuneCmd;
+  line: string;
+  timeoutMs: number;
+  resolve: (o: TuneOutcome) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+  sent: boolean;
+  done: boolean;
+}
+
+interface NodeSlot {
+  inFlight: PendingTune | null;
+  queue: PendingTune[];
+}
+
+interface StopWait {
+  target: 'ALL' | NodeId;
+  expected: NodeId[];
+  replies: Map<NodeId, TuneResult>;
+  timer: ReturnType<typeof setTimeout> | null;
+  settled: boolean;
+  resolve: (r: StopResult) => void;
+}
+
+interface PendingCal {
+  id: NodeId;
+  cmd: CalCmd;
+  timer: ReturnType<typeof setTimeout> | null;
+  resolve: (o: CalOutcome) => void;
+}
+
+interface SgState {
+  id: NodeId;
+  deg: number;
+  stage: 'SGZERO' | 'SAVE';
+  acked: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  current: PendingTune | null;
+  resolve: (r: SgResult) => void;
+}
+
+interface JogState {
+  id: NodeId;
+  axis: CalAxis;
+  pwm: number;
+  timer: ReturnType<typeof setInterval>;
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function fmt(n: number): string {
+  return String(parseFloat(n.toFixed(4)));
+}
+
+function clamp(x: number, lo: number, hi: number): number {
+  return x < lo ? lo : x > hi ? hi : x;
+}
+
+function reqNodeId(id: number): void {
+  if (!Number.isInteger(id) || id < MIN_NODE_ID || id > MAX_NODE_ID) {
+    throw new ArbiterError('INVALID_ARGUMENT', `node id must be an integer ${MIN_NODE_ID}..${MAX_NODE_ID}`);
+  }
+}
+
+function reqAxis(axis: string): void {
+  if (axis !== 'A' && axis !== 'B') throw new ArbiterError('INVALID_ARGUMENT', 'axis must be A or B');
+}
+
+function reqFinite(name: string, v: number): void {
+  if (typeof v !== 'number' || !Number.isFinite(v)) {
+    throw new ArbiterError('INVALID_ARGUMENT', `${name} must be a finite number`);
+  }
+}
+
+function reqIntRange(name: string, v: number, lo: number, hi: number): void {
+  if (!Number.isInteger(v) || v < lo || v > hi) {
+    throw new ArbiterError('INVALID_ARGUMENT', `${name} must be an integer ${lo}..${hi}`);
+  }
+}
+
+export class CommandArbiter {
+  private arm: ArmState = 'DISARMED';
+  private readonly store?: NodeStore;
+  private readonly unsubs: Unsubscribe[] = [];
+  private readonly armCbs = new Set<(s: ArmState) => void>();
+  private readonly errCbs = new Set<(e: Error) => void>();
+  private readonly onlineNodes = new Set<NodeId>();
+  private readonly slots = new Map<NodeId, NodeSlot>();
+  private stale: Array<{ id: NodeId; cmd: TuneCmd; at: number }> = [];
+  private stops: StopWait[] = [];
+  private readonly cals = new Map<string, PendingCal>();
+  private jog: JogState | null = null;
+  private sg: SgState | null = null;
+  private targetNode: NodeId | null = null;
+  private activeAxis: CalAxis = 'A';
+  private readonly p2 = new Map<string, string>();
+  private p2Timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(
+    private readonly transport: ITransport,
+    options: ArbiterOptions = {},
+  ) {
+    this.store = options.store;
+    this.unsubs.push(transport.onLine((l) => this.onLine(l)));
+    this.unsubs.push(transport.onStateChange((c) => this.onState(c)));
+    if (transport.isConnected()) this.onState(true);
+  }
+
+  // ---- lifecycle -------------------------------------------------------------------------
+
+  getArmState(): ArmState {
+    return this.arm;
+  }
+
+  getOnlineNodes(): NodeId[] {
+    return [...this.onlineNodes].sort((a, b) => a - b);
+  }
+
+  onArmStateChange(cb: (s: ArmState) => void): Unsubscribe {
+    this.armCbs.add(cb);
+    return () => this.armCbs.delete(cb);
+  }
+
+  onError(cb: (e: Error) => void): Unsubscribe {
+    this.errCbs.add(cb);
+    return () => this.errCbs.delete(cb);
+  }
+
+  async connect(): Promise<void> {
+    await this.transport.connect();
+  }
+
+  async disconnect(): Promise<void> {
+    await this.transport.disconnect();
+  }
+
+  dispose(): void {
+    for (const u of this.unsubs.splice(0)) u();
+    this.resetAll();
+  }
+
+  /** Explicit opt-in for POS/RAW/MODE PID|RAW/jog/nudge. Never done implicitly, never replays setpoints. */
+  armMotion(): void {
+    this.requireConnected();
+    if (this.p2Timer === null) {
+      this.p2Timer = setInterval(() => this.flushP2(), TIMING.POS_FLUSH_MS);
+    }
+    this.setArm('ARMED');
+  }
+
+  /** Leaves the armed state and drops buffered setpoints; does not command the nodes. */
+  async disarmMotion(): Promise<void> {
+    this.setArm('DISARMED');
+    await this.stopJog();
+  }
+
+  private setArm(s: ArmState): void {
+    if (s === 'DISARMED') {
+      if (this.p2Timer !== null) clearInterval(this.p2Timer);
+      this.p2Timer = null;
+      this.p2.clear();
+    }
+    if (this.arm === s) return;
+    this.arm = s;
+    for (const cb of [...this.armCbs]) cb(s);
+  }
+
+  private requireConnected(): void {
+    if (!this.transport.isConnected()) throw new ArbiterError('NOT_CONNECTED', 'transport is not connected');
+  }
+
+  private requireArmed(): void {
+    if (this.arm !== 'ARMED') throw new ArbiterError('DISARMED', 'motion is DISARMED: call armMotion() first');
+  }
+
+  private onState(connected: boolean): void {
+    // Connect and disconnect both land in DISARMED with nothing replayed.
+    this.resetAll();
+    if (connected) {
+      this.transport.sendLine('TELEM ALL').catch((e) => this.report(e));
+    } else {
+      this.store?.markAllOffline();
+    }
+  }
+
+  private resetAll(): void {
+    this.stopJogLocal();
+    this.setArm('DISARMED');
+    this.cancelSg();
+    this.purgeAllTunes('DISCONNECTED', false);
+    for (const w of [...this.stops]) this.settleStop(w, 'DISCONNECTED');
+    for (const pc of [...this.cals.values()]) this.resolveCal(pc, 'DISCONNECTED');
+    this.stale = [];
+    this.onlineNodes.clear();
+  }
+
+  private report(e: unknown): void {
+    const err = e instanceof Error ? e : new Error(String(e));
+    for (const cb of [...this.errCbs]) cb(err);
+  }
+
+  // ---- incoming ---------------------------------------------------------------------------
+
+  private onLine(raw: string): void {
+    const p = parseLine(raw);
+    this.store?.ingest(p);
+    if (p.kind === 'telem') {
+      if (p.online) this.onlineNodes.add(p.id);
+      else this.onlineNodes.delete(p.id);
+    } else if (p.kind === 'tune') {
+      this.onTune(p);
+    } else if (p.kind === 'cal') {
+      this.onCal(p);
+    }
+  }
+
+  // ---- P1: per-node single in-flight tune scheduler ------------------------------------------
+
+  /** Queues a tune line for a node. At most one tune per node is in flight; others wait in FIFO order. */
+  private submitTune(
+    id: NodeId,
+    cmd: TuneCmd,
+    line: string,
+    onCreate?: (p: PendingTune) => void,
+  ): Promise<TuneOutcome> {
+    reqNodeId(id);
+    this.requireConnected();
+    const v = validateOutgoingLine(line);
+    if (!v.ok) throw new ArbiterError('INVALID_ARGUMENT', `invalid line: ${v.reason}`);
+    let slot = this.slots.get(id);
+    if (!slot) {
+      slot = { inFlight: null, queue: [] };
+      this.slots.set(id, slot);
+    }
+    if (slot.queue.length >= MAX_QUEUED_TUNES_PER_NODE) {
+      throw new ArbiterError('QUEUE_FULL', `tune queue for node ${id} is full`);
+    }
+    return new Promise<TuneOutcome>((resolve) => {
+      const p: PendingTune = {
+        id, cmd, line, resolve, timer: null, sent: false, done: false,
+        timeoutMs: cmd === 'SAVE' ? TIMING.SAVE_HOST_TIMEOUT_MS : TIMING.TUNE_HOST_TIMEOUT_MS,
+      };
+      onCreate?.(p);
+      (slot as NodeSlot).queue.push(p);
+      this.pumpSlot(id);
+    });
+  }
+
+  private pumpSlot(id: NodeId): void {
+    const slot = this.slots.get(id);
+    if (!slot || slot.inFlight || slot.queue.length === 0) return;
+    const p = slot.queue.shift() as PendingTune;
+    slot.inFlight = p;
+    p.sent = true;
+    p.timer = setTimeout(() => this.finishTune(p, 'TIMEOUT', 'host'), p.timeoutMs);
+    this.transport.sendLine(p.line).catch((e) => this.finishTune(p, 'WRITE_ERROR', 'host', undefined, errMsg(e)));
+  }
+
+  private finishTune(
+    p: PendingTune,
+    result: TuneOutcome['result'],
+    source: 'hub' | 'host',
+    txn?: number,
+    error?: string,
+  ): void {
+    if (p.done) return;
+    p.done = true;
+    if (p.timer !== null) clearTimeout(p.timer);
+    p.timer = null;
+    const slot = this.slots.get(p.id);
+    if (slot && slot.inFlight === p) {
+      slot.inFlight = null;
+      this.pumpSlot(p.id);
+    }
+    p.resolve({ id: p.id, cmd: p.cmd, result, confirmed: result === 'ACK' && source === 'hub', txn, source, error });
+  }
+
+  /** Resolves every queued / in-flight tune locally. Sent ones may still produce a late hub TIMEOUT. */
+  private purgeAllTunes(result: 'PURGED' | 'DISCONNECTED', markStale: boolean): void {
+    const now = Date.now();
+    for (const [id, slot] of [...this.slots]) {
+      const queued = slot.queue.splice(0);
+      const flying = slot.inFlight;
+      slot.inFlight = null;
+      if (flying && markStale && !flying.done) this.stale.push({ id, cmd: flying.cmd, at: now });
+      for (const p of [...queued, ...(flying ? [flying] : [])]) this.finishTune(p, result, 'host');
+    }
+    this.slots.clear();
+  }
+
+  private takeStale(id: NodeId, cmd: TuneCmd): boolean {
+    const now = Date.now();
+    this.stale = this.stale.filter((s) => now - s.at <= TIMING.STALE_TTL_MS);
+    const i = this.stale.findIndex((s) => s.id === id && s.cmd === cmd);
+    if (i < 0) return false;
+    this.stale.splice(i, 1);
+    return true;
+  }
+
+  private onTune(t: TuneLine): void {
+    if (t.cmd === 'STOP') {
+      for (const w of [...this.stops]) this.recordStop(w, t);
+      return;
+    }
+    // A late hub TIMEOUT for a tune already resolved locally as PURGED must not hit a newer tune.
+    if (t.result === 'TIMEOUT' && this.takeStale(t.id, t.cmd)) return;
+    const p = this.slots.get(t.id)?.inFlight;
+    if (p && !p.done && p.cmd === t.cmd) this.finishTune(p, t.result, 'hub', t.txn);
+  }
+
+  // ---- P0: global E-STOP --------------------------------------------------------------------
+
+  /**
+   * Immediate, queue-bypassing STOP. Resolves ONLY after matching @TUNE ... cmd=STOP line(s), a host
+   * fallback timeout, a write failure, or a disconnect. A resolved sendLine is never a confirmation.
+   */
+  emergencyStop(target: 'ALL' | NodeId = 'ALL'): Promise<StopResult> {
+    if (target !== 'ALL') reqNodeId(target);
+    // Purge everything first so nothing queued can run after (or ahead of) the STOP.
+    this.stopJogLocal();
+    this.purgeAllTunes('PURGED', true);
+    this.cancelSg();
+    for (const pc of [...this.cals.values()]) this.resolveCal(pc, 'PURGED');
+    this.setArm('DISARMED');
+    const expected = target === 'ALL' ? this.getOnlineNodes() : [target];
+    return new Promise<StopResult>((resolve) => {
+      const w: StopWait = { target, expected, replies: new Map(), timer: null, settled: false, resolve };
+      this.stops.push(w);
+      w.timer = setTimeout(() => this.settleStop(w, 'TIMEOUT'), TIMING.STOP_HOST_TIMEOUT_MS);
+      this.transport
+        .sendLine(target === 'ALL' ? 'STOP' : `STOP ${target}`)
+        .catch((e) => this.settleStop(w, 'WRITE_ERROR', errMsg(e)));
+    });
+  }
+
+  private recordStop(w: StopWait, t: TuneLine): void {
+    if (w.settled) return;
+    if (w.target !== 'ALL' && w.target !== t.id) return;
+    w.replies.set(t.id, t.result);
+    if (w.expected.length > 0 && w.expected.every((id) => w.replies.has(id))) this.settleStop(w);
+  }
+
+  private settleStop(w: StopWait, forced?: StopResult['outcome'], error?: string): void {
+    if (w.settled) return;
+    w.settled = true;
+    if (w.timer !== null) clearTimeout(w.timer);
+    this.stops = this.stops.filter((x) => x !== w);
+    const nodes: Record<number, TuneResult> = {};
+    for (const [id, r] of w.replies) nodes[id] = r;
+    const results = w.expected.map((id) => w.replies.get(id));
+    const allAck = w.expected.length > 0 && results.every((r) => r === 'ACK');
+    let outcome: StopResult['outcome'];
+    if (forced === 'WRITE_ERROR' || forced === 'DISCONNECTED') outcome = forced;
+    else if (w.expected.length === 0) outcome = 'NO_ONLINE_NODES';
+    else if (allAck) outcome = 'ACK';
+    else if (results.includes('REJECTED')) outcome = 'REJECTED';
+    else outcome = 'TIMEOUT';
+    w.resolve({
+      target: w.target,
+      confirmed: allAck && outcome === 'ACK',
+      outcome,
+      expected: [...w.expected],
+      nodes,
+      error,
+    });
+  }
+
+  // ---- P1 public API: tunes ------------------------------------------------------------------
+  // Validation failures throw ArbiterError synchronously; hub/transport outcomes resolve the Promise.
+
+  pid(id: NodeId, axis: CalAxis, kp: number, ki: number, kd: number): Promise<TuneOutcome> {
+    reqAxis(axis);
+    for (const [n, v] of [['kp', kp], ['ki', ki], ['kd', kd]] as const) {
+      reqFinite(n, v);
+      if (v < 0 || v > 1000) throw new ArbiterError('INVALID_ARGUMENT', `${n} must be 0..1000`);
+    }
+    return this.submitTune(id, 'PID', `PID ${id} ${axis} ${fmt(kp)} ${fmt(ki)} ${fmt(kd)}`);
+  }
+
+  pwm(id: NodeId, axis: CalAxis, min: number, max: number): Promise<TuneOutcome> {
+    reqAxis(axis);
+    reqFinite('min', min);
+    reqFinite('max', max);
+    if (!(min >= 0 && min <= max && max <= 1000)) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min <= max <= 1000');
+    }
+    return this.submitTune(id, 'PWM', `PWM ${id} ${axis} ${fmt(min)} ${fmt(max)}`);
+  }
+
+  lim(id: NodeId, axis: CalAxis, minDeg: number, maxDeg: number): Promise<TuneOutcome> {
+    reqAxis(axis);
+    reqFinite('minDeg', minDeg);
+    reqFinite('maxDeg', maxDeg);
+    if (!(minDeg >= 0 && minDeg < maxDeg && maxDeg <= 115)) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min < max <= 115');
+    }
+    return this.submitTune(id, 'LIM', `LIM ${id} ${axis} ${fmt(minDeg)} ${fmt(maxDeg)}`);
+  }
+
+  stall(id: NodeId, axis: CalAxis, pwm: number, ms: number): Promise<TuneOutcome> {
+    reqAxis(axis);
+    reqIntRange('pwm', pwm, 0, 1000);
+    reqIntRange('ms', ms, 20, 5000);
+    return this.submitTune(id, 'STALL', `STALL ${id} ${axis} ${pwm} ${ms}`);
+  }
+
+  dir(id: NodeId, axis: CalAxis, motorSign: 1 | -1, sensorSign: 1 | -1): Promise<TuneOutcome> {
+    reqAxis(axis);
+    if ((motorSign !== 1 && motorSign !== -1) || (sensorSign !== 1 && sensorSign !== -1)) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'signs must be +1 or -1');
+    }
+    return this.submitTune(id, 'DIR', `DIR ${id} ${axis} ${motorSign} ${sensorSign}`);
+  }
+
+  clrstall(id: NodeId, axis: CalAxis): Promise<TuneOutcome> {
+    reqAxis(axis);
+    return this.submitTune(id, 'CLRSTALL', `CLRSTALL ${id} ${axis}`);
+  }
+
+  save(id: NodeId): Promise<TuneOutcome> {
+    return this.submitTune(id, 'SAVE', `SAVE ${id}`);
+  }
+
+  // ---- mode / telemetry / raw passthrough ------------------------------------------------------
+
+  /** IDLE is always allowed; PID and RAW require armMotion(). */
+  setMode(target: NodeId | 'ALL', mode: 'IDLE' | 'RAW' | 'PID'): Promise<void> {
+    if (target !== 'ALL') reqNodeId(target);
+    if (mode !== 'IDLE' && mode !== 'RAW' && mode !== 'PID') {
+      throw new ArbiterError('INVALID_ARGUMENT', 'mode must be IDLE, RAW or PID');
+    }
+    this.requireConnected();
+    if (mode !== 'IDLE') this.requireArmed();
+    else {
+      this.stopJogLocal();
+      for (const k of [...this.p2.keys()]) {
+        if (target === 'ALL' || k.endsWith(`:${target}`)) this.p2.delete(k);
+      }
+    }
+    return this.transport.sendLine(`MODE ${target} ${mode}`);
+  }
+
+  requestTelem(target: NodeId | 'ALL' | 'OFF'): Promise<void> {
+    if (target !== 'ALL' && target !== 'OFF') reqNodeId(target);
+    this.requireConnected();
+    return this.transport.sendLine(`TELEM ${target}`);
+  }
+
+  requestStatus(): Promise<void> {
+    this.requireConnected();
+    return this.transport.sendLine('STATUS');
+  }
+
+  /**
+   * Raw CLI passthrough for an engineering console. Admin verbs (WIFI/OTA/CH/SETWIFI/SETID/SETCH) are
+   * always refused, and verbs that have a safety-aware structured API must use it.
+   */
+  sendRaw(line: string): Promise<void> {
+    const verb = line.trim().split(/[ \t]+/)[0]?.toUpperCase() ?? '';
+    if (ADMIN_VERBS.includes(verb)) {
+      throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
+    }
+    if (STRUCTURED_ONLY.includes(verb)) {
+      throw new ArbiterError('USE_STRUCTURED_API', `${verb} must be sent through its structured arbiter API`);
+    }
+    this.requireConnected();
+    return this.transport.sendLine(line);
+  }
+
+  // ---- P2: continuous POS / RAW (latest-value coalescing) ---------------------------------------
+
+  /** Buffers the latest POS per node; flushed every 100 ms while ARMED. Rejects (no buffering) if DISARMED. */
+  pos(id: NodeId, sg90Deg: number, mcpDeg: number, pipDeg: number, maxPwm?: number): void {
+    this.requireArmed();
+    reqNodeId(id);
+    reqFinite('sg90', sg90Deg);
+    reqFinite('mcp', mcpDeg);
+    reqFinite('pip', pipDeg);
+    let line = `POS ${id} ${fmt(sg90Deg)} ${fmt(clamp(mcpDeg, 0, 115))} ${fmt(clamp(pipDeg, 0, 115))}`;
+    if (maxPwm !== undefined) {
+      reqFinite('maxPwm', maxPwm);
+      line += ` ${Math.round(clamp(maxPwm, 0, 1000))}`;
+    }
+    this.p2.set(`POS:${id}`, line);
+  }
+
+  /** Buffers the latest RAW per node (PWM clamped to -1000..1000). Rejects (no buffering) if DISARMED. */
+  raw(id: NodeId, pwmA: number, pwmB: number): void {
+    this.requireArmed();
+    reqNodeId(id);
+    reqFinite('pwmA', pwmA);
+    reqFinite('pwmB', pwmB);
+    const a = Math.round(clamp(pwmA, -1000, 1000));
+    const b = Math.round(clamp(pwmB, -1000, 1000));
+    this.p2.set(`RAW:${id}`, `RAW ${id} ${a} ${b}`);
+  }
+
+  private flushP2(): void {
+    if (this.arm !== 'ARMED' || !this.transport.isConnected()) return;
+    for (const [key, line] of [...this.p2]) {
+      this.p2.delete(key);
+      this.transport.sendLine(line).catch((e) => this.report(e));
+    }
+  }
+
+  // ---- P1: calibration --------------------------------------------------------------------------
+
+  private submitCal(id: NodeId, cmd: CalCmd, line: string, timeoutMs: number): Promise<CalOutcome> {
+    reqNodeId(id);
+    this.requireConnected();
+    const key = `${id}:${cmd}`;
+    if (this.cals.has(key)) throw new ArbiterError('BUSY', `CAL ${cmd} for node ${id} is already pending`);
+    return new Promise<CalOutcome>((resolve) => {
+      const pc: PendingCal = { id, cmd, timer: null, resolve };
+      pc.timer = setTimeout(() => this.resolveCal(pc, 'TIMEOUT'), timeoutMs);
+      this.cals.set(key, pc);
+      this.transport.sendLine(line).catch((e) => this.resolveCal(pc, 'WRITE_ERROR', undefined, errMsg(e)));
+    });
+  }
+
+  private resolveCal(pc: PendingCal, status: CalOutcome['status'], line?: CalLine, error?: string): void {
+    const key = `${pc.id}:${pc.cmd}`;
+    if (this.cals.get(key) !== pc) return;
+    this.cals.delete(key);
+    if (pc.timer !== null) clearTimeout(pc.timer);
+    pc.timer = null;
+    // Success is ONLY an explicit @CAL ... status=CAL_OK for the same node and command.
+    pc.resolve({ id: pc.id, cmd: pc.cmd, ok: status === 'CAL_OK' && line !== undefined, status, line, error });
+  }
+
+  private onCal(c: CalLine): void {
+    const pc = this.cals.get(`${c.id}:${c.cmd}`);
+    if (pc) this.resolveCal(pc, c.status, c);
+  }
+
+  /** Resolves on @CAL cmd=ENTER: ok only for CAL_OK (ERR_BAD_STATE when latched, TIMEOUT if silent). */
+  calEnter(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
+    reqAxis(axis);
+    return this.submitCal(id, 'ENTER', `CAL ENTER ${id} ${axis}`, TIMING.CAL_TIMEOUT_MS);
+  }
+
+  /** Confirms ONLY on @CAL cmd=EXIT status=CAL_OK. */
+  calExit(id: NodeId): Promise<CalOutcome> {
+    if (this.jog?.id === id) this.stopJogLocal();
+    return this.submitCal(id, 'EXIT', `CAL EXIT ${id}`, TIMING.CAL_TIMEOUT_MS);
+  }
+
+  calNudge(id: NodeId, axis: CalAxis, pwm: number, ms: number): Promise<CalOutcome> {
+    reqAxis(axis);
+    reqIntRange('pwm', pwm, -450, 450);
+    if (pwm === 0) throw new ArbiterError('INVALID_ARGUMENT', 'NUDGE pwm must not be 0');
+    reqIntRange('ms', ms, 1, 1000);
+    this.requireArmed();
+    return this.submitCal(id, 'NUDGE', `CAL NUDGE ${id} ${axis} ${pwm} ${ms}`, TIMING.CAL_TIMEOUT_MS);
+  }
+
+  calCap(id: NodeId, axis: CalAxis, angleDeg: 0 | 45 | 90 | 115): Promise<CalOutcome> {
+    reqAxis(axis);
+    if (![0, 45, 90, 115].includes(angleDeg)) {
+      throw new ArbiterError('INVALID_ARGUMENT', 'CAP angle must be 0, 45, 90 or 115');
+    }
+    return this.submitCal(id, 'CAP', `CAL CAP ${id} ${axis} ${angleDeg}`, TIMING.CAL_TIMEOUT_MS);
+  }
+
+  /** CAL SAVE writes NVS, so it gets the longer 2500 ms window. */
+  calSave(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
+    reqAxis(axis);
+    return this.submitCal(id, 'SAVE', `CAL SAVE ${id} ${axis}`, TIMING.CAL_SAVE_TIMEOUT_MS);
+  }
+
+  // ---- CAL JOG: hold-to-jog stream ----------------------------------------------------------------
+
+  isJogActive(): boolean {
+    return this.jog !== null;
+  }
+
+  /** Starts (or retargets) a jog; re-sends every 70 ms until stopJog(). pwm 0 is treated as a release. */
+  async startJog(id: NodeId, axis: CalAxis, pwm: number): Promise<void> {
+    reqNodeId(id);
+    reqAxis(axis);
+    reqIntRange('pwm', pwm, -450, 450);
+    this.requireConnected();
+    this.requireArmed();
+    if (pwm === 0) return this.stopJog();
+    if (this.jog && (this.jog.id !== id || this.jog.axis !== axis)) await this.stopJog();
+    if (this.jog) {
+      this.jog.pwm = pwm;
+      return;
+    }
+    const j: JogState = {
+      id, axis, pwm,
+      timer: setInterval(() => {
+        if (this.jog !== j) return;
+        this.transport.sendLine(`CAL JOG ${j.id} ${j.axis} ${j.pwm}`).catch((e) => {
+          this.stopJogLocal();
+          this.report(e);
+        });
+      }, TIMING.JOG_STREAM_MS),
+    };
+    this.jog = j;
+    try {
+      await this.transport.sendLine(`CAL JOG ${id} ${axis} ${pwm}`);
+    } catch (e) {
+      if (this.jog === j) this.stopJogLocal();
+      throw e;
+    }
+  }
+
+  /** Release / blur: sends `CAL JOG ... 0` ONLY if a jog is currently active. */
+  async stopJog(): Promise<void> {
+    const j = this.jog;
+    if (!j) return;
+    this.stopJogLocal();
+    await this.transport.sendLine(`CAL JOG ${j.id} ${j.axis} 0`);
+  }
+
+  private stopJogLocal(): void {
+    if (this.jog) clearInterval(this.jog.timer);
+    this.jog = null;
+  }
+
+  // ---- target node / axis ---------------------------------------------------------------------------
+
+  getTargetNode(): NodeId | null {
+    return this.targetNode;
+  }
+
+  getActiveAxis(): CalAxis {
+    return this.activeAxis;
+  }
+
+  /** A target-node change abandons a pending SGZERO -> SAVE for another node and stops the jog. */
+  async setTargetNode(id: NodeId | null): Promise<void> {
+    if (id !== null) reqNodeId(id);
+    const changed = this.targetNode !== id;
+    this.targetNode = id;
+    if (!changed) return;
+    if (this.sg && this.sg.id !== id) this.cancelSg();
+    await this.stopJog();
+  }
+
+  /** Axis change only stops the jog; it does NOT clear a pending SGZERO -> SAVE. */
+  async setActiveAxis(axis: CalAxis): Promise<void> {
+    reqAxis(axis);
+    this.activeAxis = axis;
+    await this.stopJog();
+  }
+
+  // ---- SGZERO -> SAVE two-stage sequencer -------------------------------------------------------------
+
+  hasPendingSgSave(): boolean {
+    return this.sg !== null;
+  }
+
+  /** SGZERO, wait for ACK, then SAVE, wait for ACK. Only SAVE ACK means persisted to NVS. */
+  sgzeroAndSave(id: NodeId, deg: number): Promise<SgResult> {
+    reqNodeId(id);
+    reqFinite('deg', deg);
+    if (deg < -45 || deg > 45) throw new ArbiterError('INVALID_ARGUMENT', 'SGZERO must be -45..45 degrees');
+    this.requireConnected();
+    if (this.sg) throw new ArbiterError('BUSY', 'an SGZERO -> SAVE sequence is already pending');
+    return new Promise<SgResult>((resolve) => {
+      const sg: SgState = { id, deg, stage: 'SGZERO', acked: false, timer: null, current: null, resolve };
+      this.sg = sg;
+      this.runSgStage(sg);
+    });
+  }
+
+  private runSgStage(sg: SgState): void {
+    const cmd: TuneCmd = sg.stage;
+    const line = cmd === 'SGZERO' ? `SGZERO ${sg.id} ${fmt(sg.deg)}` : `SAVE ${sg.id}`;
+    sg.timer = setTimeout(() => {
+      if (this.sg !== sg) return;
+      if (sg.current && !sg.current.done) this.finishTune(sg.current, 'PURGED', 'host');
+      this.endSg(sg, cmd === 'SGZERO' ? 'SGZERO_TIMEOUT' : 'SAVE_TIMEOUT');
+    }, TIMING.SG_STAGE_TIMEOUT_MS);
+    let outcome: Promise<TuneOutcome>;
+    try {
+      outcome = this.submitTune(sg.id, cmd, line, (p) => {
+        sg.current = p;
+        p.timeoutMs = TIMING.SG_STAGE_TIMEOUT_MS + 1000; // the stage timer owns the 4000 ms deadline
+      });
+    } catch (e) {
+      this.endSg(sg, 'WRITE_ERROR', errMsg(e));
+      return;
+    }
+    void outcome.then((o) => this.onSgStage(sg, cmd, o));
+  }
+
+  private onSgStage(sg: SgState, cmd: TuneCmd, o: TuneOutcome): void {
+    if (this.sg !== sg || sg.stage !== cmd) return; // cancelled or superseded
+    if (o.result === 'PURGED' || o.result === 'DISCONNECTED') return;
+    if (o.result === 'WRITE_ERROR') return this.endSg(sg, 'WRITE_ERROR', o.error);
+    if (cmd === 'SGZERO') {
+      if (o.result === 'ACK') {
+        if (sg.timer !== null) clearTimeout(sg.timer);
+        sg.acked = true;
+        sg.stage = 'SAVE';
+        sg.current = null;
+        return this.runSgStage(sg);
+      }
+      // REJECTED / TIMEOUT: no SAVE is ever sent.
+      return this.endSg(sg, o.result === 'REJECTED' ? 'SGZERO_REJECTED' : 'SGZERO_TIMEOUT');
+    }
+    if (o.result === 'ACK') return this.endSg(sg, 'SAVED');
+    this.endSg(sg, o.result === 'REJECTED' ? 'SAVE_REJECTED' : 'SAVE_TIMEOUT');
+  }
+
+  private endSg(sg: SgState, outcome: SgOutcome, reason?: string): void {
+    if (this.sg !== sg) return;
+    this.sg = null;
+    if (sg.timer !== null) clearTimeout(sg.timer);
+    sg.timer = null;
+    const persisted = outcome === 'SAVED';
+    sg.resolve({ id: sg.id, deg: sg.deg, outcome, persisted, ramOnly: sg.acked && !persisted, reason });
+  }
+
+  /** Abandons the pending sequence (STOP, disconnect, target change). No SAVE is sent afterwards. */
+  private cancelSg(): void {
+    const sg = this.sg;
+    if (!sg) return;
+    if (sg.current && !sg.current.done) this.finishTune(sg.current, 'PURGED', 'host');
+    this.endSg(sg, 'CANCELLED');
+  }
+}

@@ -9,14 +9,16 @@ public/
       3f_sym120/
 src/
   transport/
-    ITransport.ts
-    WebSerialTransport.ts
-    MockHandTransport.ts
+    types.ts
+    webSerial.ts
+    mockHand.ts
   protocol/
-    ProtocolP1.ts
-    CommandArbiter.ts
+    types.ts
+    parser.ts
+    arbiter.ts
   core/
-    NodeStateStore.ts
+    nodeStore.ts
+    linkage.ts
     Kinematics.ts
     VisualInterpolator.ts
     PoseEngine.ts
@@ -33,4 +35,7 @@ src/
     RawCLI.ts
     EstopBar.ts
 tests/
-  ProtocolP1.test.ts
+  parser.test.ts
+  linkage.test.ts
+  transport.test.ts
+  mockAndArbiter.test.ts
