@@ -1,0 +1,126 @@
+{
+  "id": "3f_human",
+  "name": "3-Finger Human (Thumb opposed)",
+  "handType": "asymmetric_human",
+  "moduleClearanceMm": 30,
+  "wrist": { "offsetMm": [0, 0, 0], "rpyDeg": [0, 0, 0], "dof": 0 },
+  "palm": {
+    "mesh": "meshes/3f_human/palm.stl",
+    "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0],
+    "fallbackDimensionsMm": [24, 90, 60]
+  },
+  "fingers": [
+    {
+      "nodeId": 1,
+      "label": "Thumb",
+      "role": "thumb",
+      "basePose": { "offsetMm": [0, -40, 32], "rpyDeg": [0, 0, 90] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -10, "maxDeg": 70, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 32 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 24 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 20,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    },
+    {
+      "nodeId": 2,
+      "label": "Index",
+      "role": "finger",
+      "basePose": { "offsetMm": [0, -16, 60], "rpyDeg": [0, 0, 0] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 20,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    },
+    {
+      "nodeId": 3,
+      "label": "Middle",
+      "role": "finger",
+      "basePose": { "offsetMm": [0, 16, 60], "rpyDeg": [0, 0, 0] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 44 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 22,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    }
+  ],
+  "visuals": {
+    "palm": { "mesh": "meshes/3f_human/palm.stl", "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0] },
+    "fingers": {
+      "1": {
+        "sg90": { "mesh": "meshes/3f_human/f1_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_human/f1_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_human/f1_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_human/f1_distal.stl", "fallbackRadiusMm": 4 }
+      },
+      "2": {
+        "sg90": { "mesh": "meshes/3f_human/f2_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_human/f2_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_human/f2_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_human/f2_distal.stl", "fallbackRadiusMm": 4 }
+      },
+      "3": {
+        "sg90": { "mesh": "meshes/3f_human/f3_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_human/f3_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_human/f3_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_human/f3_distal.stl", "fallbackRadiusMm": 4 }
+      }
+    }
+  },
+  "presets": [
+    {
+      "id": "open",
+      "name": "Open",
+      "targets": {
+        "1": { "sg90": 0, "mcp": 0, "pip": 0 },
+        "2": { "sg90": 0, "mcp": 0, "pip": 0 },
+        "3": { "sg90": 0, "mcp": 0, "pip": 0 }
+      }
+    },
+    {
+      "id": "pinch",
+      "name": "Pinch",
+      "targets": {
+        "1": { "sg90": 40, "mcp": 35, "pip": 30 },
+        "2": { "sg90": 0, "mcp": 45, "pip": 40 },
+        "3": { "sg90": 0, "mcp": 0, "pip": 0 }
+      }
+    },
+    {
+      "id": "tripod",
+      "name": "Tripod",
+      "targets": {
+        "1": { "sg90": 45, "mcp": 40, "pip": 35 },
+        "2": { "sg90": 5, "mcp": 50, "pip": 40 },
+        "3": { "sg90": -5, "mcp": 50, "pip": 40 }
+      }
+    },
+    {
+      "id": "power_grip",
+      "name": "Power Grip",
+      "targets": {
+        "1": { "sg90": 50, "mcp": 70, "pip": 70 },
+        "2": { "sg90": 0, "mcp": 85, "pip": 85 },
+        "3": { "sg90": 0, "mcp": 85, "pip": 85 }
+      }
+    }
+  ]
+}

@@ -1,0 +1,117 @@
+{
+  "id": "3f_sym120",
+  "name": "3-Finger 120-degree Symmetric Gripper",
+  "handType": "symmetric_120",
+  "moduleClearanceMm": 30,
+  "wrist": { "offsetMm": [0, 0, 0], "rpyDeg": [0, 0, 0], "dof": 0 },
+  "palm": {
+    "mesh": "meshes/3f_sym120/palm.stl",
+    "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0],
+    "fallbackDimensionsMm": [96, 96, 30]
+  },
+  "fingers": [
+    {
+      "nodeId": 1,
+      "label": "Finger 1 (0 deg)",
+      "role": "finger",
+      "basePose": { "offsetMm": [42, 0, 30], "rpyDeg": [0, 0, 180] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 22,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    },
+    {
+      "nodeId": 2,
+      "label": "Finger 2 (120 deg)",
+      "role": "finger",
+      "basePose": { "offsetMm": [-21, 36.373067, 30], "rpyDeg": [0, 0, -60] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 22,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    },
+    {
+      "nodeId": 3,
+      "label": "Finger 3 (240 deg)",
+      "role": "finger",
+      "basePose": { "offsetMm": [-21, -36.373067, 30], "rpyDeg": [0, 0, 60] },
+      "joints": {
+        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
+        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "dip": {
+          "axis": "y",
+          "sign": 1,
+          "lengthMm": 22,
+          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+        }
+      }
+    }
+  ],
+  "visuals": {
+    "palm": { "mesh": "meshes/3f_sym120/palm.stl", "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0] },
+    "fingers": {
+      "1": {
+        "sg90": { "mesh": "meshes/3f_sym120/f1_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_sym120/f1_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_sym120/f1_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_sym120/f1_distal.stl", "fallbackRadiusMm": 4 }
+      },
+      "2": {
+        "sg90": { "mesh": "meshes/3f_sym120/f2_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_sym120/f2_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_sym120/f2_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_sym120/f2_distal.stl", "fallbackRadiusMm": 4 }
+      },
+      "3": {
+        "sg90": { "mesh": "meshes/3f_sym120/f3_sg90.stl", "fallbackRadiusMm": 7 },
+        "proximal": { "mesh": "meshes/3f_sym120/f3_proximal.stl", "fallbackRadiusMm": 5 },
+        "middle": { "mesh": "meshes/3f_sym120/f3_middle.stl", "fallbackRadiusMm": 4.5 },
+        "distal": { "mesh": "meshes/3f_sym120/f3_distal.stl", "fallbackRadiusMm": 4 }
+      }
+    }
+  },
+  "presets": [
+    {
+      "id": "open",
+      "name": "Open",
+      "targets": {
+        "1": { "sg90": 0, "mcp": 0, "pip": 0 },
+        "2": { "sg90": 0, "mcp": 0, "pip": 0 },
+        "3": { "sg90": 0, "mcp": 0, "pip": 0 }
+      }
+    },
+    {
+      "id": "concentric_grip",
+      "name": "Concentric Grip",
+      "targets": {
+        "1": { "sg90": 0, "mcp": 55, "pip": 50 },
+        "2": { "sg90": 0, "mcp": 55, "pip": 50 },
+        "3": { "sg90": 0, "mcp": 55, "pip": 50 }
+      }
+    },
+    {
+      "id": "parallel_pinch",
+      "name": "Parallel Pinch",
+      "targets": {
+        "1": { "sg90": 0, "mcp": 0, "pip": 0 },
+        "2": { "sg90": 0, "mcp": 70, "pip": 60 },
+        "3": { "sg90": 0, "mcp": 70, "pip": 60 }
+      }
+    }
+  ]
+}

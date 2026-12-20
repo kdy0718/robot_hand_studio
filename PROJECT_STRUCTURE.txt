@@ -3,12 +3,15 @@ docs/
 public/
   assets/
     profiles/
+      3f_human.json
+      3f_sym120.json
     meshes/
       common/
       3f_human/
       3f_sym120/
 src/
   main.ts
+  style.css
   transport/
     types.ts
     webSerial.ts
@@ -20,14 +23,21 @@ src/
   core/
     nodeStore.ts
     linkage.ts
-    Kinematics.ts
-    VisualInterpolator.ts
-    PoseEngine.ts
+    assetUrl.ts
+    profileSchema.ts
+    kinematics.ts
+    interpolator.ts
+    poseEngine.ts
+  analysis/
+    graspAnalyzer.ts
+    graspTasks.ts
+    graspWorker.ts
+    graspWorkerClient.ts
   viewer/
-    DigitalTwin.ts
-    StlLoader.ts
-    GhostTarget.ts
-    PwmStallColormap.ts
+    meshLoader.ts
+    statusColors.ts
+    handRig.ts
+    handViewer.ts
   ui/
     ControlTable.ts
     Calibration.ts
@@ -36,7 +46,12 @@ src/
     RawCLI.ts
     EstopBar.ts
 tests/
+  helpers.ts
   parser.test.ts
   linkage.test.ts
   transport.test.ts
   mockAndArbiter.test.ts
+  kinematics.test.ts
+  interpolatorAndPose.test.ts
+  graspAnalyzer.test.ts
+  viewer.test.ts
