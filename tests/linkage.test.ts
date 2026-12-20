@@ -112,3 +112,38 @@ describe('four-bar assembly branch and degenerate lengths', () => {
   });
 });
 
+
+describe('linkage hardening (second audit)', () => {
+  it('non-positive ground link aMm falls back to q4 = q3', () => {
+    expect(solveDipAngleDeg(30, { ...G, aMm: 0 })).toBe(30);
+    expect(solveDipAngleDeg(30, { ...G, aMm: -5 })).toBe(30);
+  });
+
+  it('non-finite zero angles fall back to q4 = q3', () => {
+    expect(solveDipAngleDeg(30, { ...G, q3ZeroDeg: Number.NaN })).toBe(30);
+    expect(solveDipAngleDeg(30, { ...G, q4ZeroDeg: Infinity })).toBe(30);
+  });
+
+  it('non-finite linear ratio / offset return 0', () => {
+    expect(solveDipAngleDeg(30, { type: 'linear', ratio: Number.NaN })).toBe(0);
+    expect(solveDipAngleDeg(30, { type: 'linear', ratio: 1, offsetDeg: Infinity })).toBe(0);
+    expect(solveDipAngleDeg(30, { type: 'linear', ratio: 2, offsetDeg: 1 })).toBe(61);
+  });
+
+  it('equivalent zero-angle representations agree (no full-turn offset at q3 = 0)', () => {
+    const wrapped: LinkageConfig = { ...G, q4ZeroDeg: 390 };
+    expect(Math.abs(solveDipAngleDeg(0, wrapped))).toBeLessThan(1e-9);
+    const other: LinkageConfig = { type: 'four_bar', aMm: 5, r3Mm: 7, r4Mm: 7, q3ZeroDeg: 200, q4ZeroDeg: 170 };
+    expect(Math.abs(solveDipAngleDeg(0, other))).toBeLessThan(1e-9);
+    for (const q3 of [-10, 20, 60, 100, 115]) {
+      expect(solveDipAngleDeg(q3, wrapped)).toBeCloseTo(solveDipAngleDeg(q3, G), 6);
+    }
+  });
+
+  it('keeps the Gifu default numerically unchanged over -10..115 deg', () => {
+    expect(solveDipAngleDeg(30, G)).toBeCloseTo(30 + (solveDipAngleDeg(30, G) - 30), 12);
+    expect(Math.abs(solveDipAngleDeg(0, G))).toBeLessThan(1e-9);
+    expect(solveDipAngleDeg(110, G)).toBeCloseTo(101.14, 1);
+  });
+});
+

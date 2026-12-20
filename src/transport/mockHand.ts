@@ -12,7 +12,7 @@ import {
   type NodeMode,
   type TuneCmd,
 } from '../protocol/types';
-import { validateOutgoingLine, type ITransport, type Unsubscribe } from './types';
+import { validateOutgoingLine, type ITransport, type SendOptions, type Unsubscribe } from './types';
 
 export const MOCK_FW = 'v1.1.1';
 export const TICK_MS = 10;
@@ -203,15 +203,17 @@ export class MockHandTransport implements ITransport {
     for (const cb of [...this.stateCbs]) cb(false);
   }
 
-  async sendLine(line: string): Promise<void> {
+  async sendLine(line: string, options?: SendOptions): Promise<void> {
     const v = validateOutgoingLine(line);
     if (!v.ok) throw new Error(`Invalid outgoing line: ${v.reason}`);
     if (!this.connected) throw new Error('Transport is not connected');
+    if (options?.signal?.aborted) throw new Error('Write aborted');
     if (this.failNextWrite) {
       const e = this.failNextWrite;
       this.failNextWrite = null;
       throw e;
     }
+    options?.onWriteStart?.();
     this.hostLines.push(line);
     this.handle(line);
   }
@@ -313,13 +315,18 @@ export class MockHandTransport implements ITransport {
     if (n.mode === 'PID') {
       n.sg90 += (n.sg90Target - n.sg90) * (1 - Math.exp(-d / 100)); // the SG90 only slews while driven
       for (const i of [0, 1] as const) {
-        if (n.stall[i]) {
+        if (n.stall[i] || n.maxPwm <= 0) {
           n.pwm[i] = 0;
           continue;
         }
-        const err = n.target[i] - n.pos[i];
-        n.pos[i] = clamp(n.pos[i] + err * k, n.limMin[i], n.limMax[i]);
-        n.pwm[i] = Math.abs(err) > 0.2 ? clamp(Math.round(err * 12), -n.maxPwm, n.maxPwm) : 0;
+        // The target is clamped to lim_min..lim_max, and outward drive is zeroed at an endpoint.
+        const effTarget = clamp(n.target[i], n.limMin[i], n.limMax[i]);
+        const err = effTarget - n.pos[i];
+        let pwm = Math.abs(err) > 0.2 ? clamp(Math.round(err * 12), -n.maxPwm, n.maxPwm) : 0;
+        if ((n.pos[i] <= n.limMin[i] && pwm < 0) || (n.pos[i] >= n.limMax[i] && pwm > 0)) pwm = 0;
+        n.pwm[i] = pwm;
+        if ((n.pos[i] <= n.limMin[i] && err < 0) || (n.pos[i] >= n.limMax[i] && err > 0)) continue;
+        n.pos[i] = clamp(n.pos[i] + err * k * (n.maxPwm / 1000), n.limMin[i], n.limMax[i]);
       }
     } else if (n.mode === 'RAW') {
       for (const i of [0, 1] as const) {
@@ -789,7 +796,13 @@ export class MockHandTransport implements ITransport {
     }
     if (sub === 'ENTER') return this.calEnter(n, ax);
     if (n.mode !== 'CALIB') return this.emitCal(n, ax, sub, 'ERR_BAD_STATE');
-    if (axis !== null) n.calAxis = axis;
+    if (axis !== null && axis !== n.calAxis) {
+      // Switching axis: the previous axis must not be left driven.
+      n.pwm[n.calAxis] = 0;
+      n.jogPwm = 0;
+      n.jogUntil = 0;
+      n.calAxis = axis;
+    }
     // Scheduled completions are bound to this token: STOP / CAL EXIT / MODE IDLE bump enterTok and cancel them.
     const tok = this.enterTok.get(n.id) ?? 0;
     const alive = (): boolean => (this.enterTok.get(n.id) ?? 0) === tok && n.mode === 'CALIB';
@@ -843,7 +856,11 @@ export class MockHandTransport implements ITransport {
 
   private calEnter(n: NodeSim, axis: AxisIdx): void {
     const tok = (this.enterTok.get(n.id) ?? 0) + 1;
-    this.enterTok.set(n.id, tok);
+    this.enterTok.set(n.id, tok); // cancels any in-flight NUDGE / CAP / SAVE completion...
+    n.calBusy = false; // ...so it must not leave the node stuck busy
+    n.jogPwm = 0;
+    n.jogUntil = 0;
+    n.pwm = [0, 0];
     n.calAxis = axis;
     // Deferred: the node waits for the hub's MODE_CALIB heartbeat (<= 300 ms) before replying.
     this.schedule(60, () => {
@@ -852,6 +869,9 @@ export class MockHandTransport implements ITransport {
       n.mode = 'CALIB';
       n.cmd = 'CALIB';
       n.pwm = [0, 0];
+      n.calBusy = false;
+      n.jogPwm = 0;
+      n.jogUntil = 0;
       n.calMask = 0;
       n.calPoint = 0;
       this.emitCal(n, axis, 'ENTER', 'CAL_OK');

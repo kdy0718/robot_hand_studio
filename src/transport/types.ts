@@ -3,13 +3,20 @@ import { HUB_MAX_LINE_BYTES } from '../protocol/types';
 export type TransportKind = 'serial' | 'mock';
 export type Unsubscribe = () => void;
 
+export interface SendOptions {
+  /** Aborts a queued write if it has not yet been handed to the underlying stream writer. */
+  signal?: AbortSignal;
+  /** Invoked immediately before bytes are handed to the underlying writer/handler. */
+  onWriteStart?: () => void;
+}
+
 export interface ITransport {
   readonly kind: TransportKind;
   isConnected(): boolean;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   /** Sends one text line (terminator appended by the transport). Rejects on invalid line or write failure. */
-  sendLine(line: string): Promise<void>;
+  sendLine(line: string, options?: SendOptions): Promise<void>;
   /** Subscribes to complete received lines (terminators stripped). */
   onLine(cb: (line: string) => void): Unsubscribe;
   /** Subscribes to connection state changes (true = connected). */
@@ -66,7 +73,8 @@ export class LineSplitter {
       } else {
         this.lastWasCR = false;
         if (this.overflowing) continue; // discard the rest of an oversized frame
-        if (this.buf.length >= this.maxLen) {
+        // `ch` is a full code point (1 or 2 UTF-16 units): check the bound on code units, exactly.
+        if (this.buf.length + ch.length > this.maxLen) {
           this.overflowing = true;
           this.buf = '';
           continue;

@@ -1,5 +1,11 @@
 /// <reference types="w3c-web-serial" />
-import { LineSplitter, validateOutgoingLine, type ITransport, type Unsubscribe } from './types';
+import {
+  LineSplitter,
+  validateOutgoingLine,
+  type ITransport,
+  type SendOptions,
+  type Unsubscribe,
+} from './types';
 
 export const SERIAL_OPTIONS = {
   baudRate: 115200,
@@ -23,10 +29,34 @@ interface WriteItem {
   sid: number;
   resolve: () => void;
   reject: (e: Error) => void;
+  /** Invoked right before the bytes are handed to writer.write(). */
+  onWriteStart?: () => void;
+  /** Detaches the AbortSignal listener (set only while the item is still queued). */
+  cleanupAbort?: () => void;
 }
 
 function toError(e: unknown): Error {
   return e instanceof Error ? e : new Error(String(e));
+}
+
+/** Longest time teardown waits for a writer that is stuck on a stalled in-flight write before moving on. */
+export const WRITER_RELEASE_TIMEOUT_MS = 500;
+
+/** Resolves when `p` settles OR after `ms`, whichever is first; never rejects. */
+function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    p.then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+    );
+  });
 }
 
 export class WebSerialTransport implements ITransport {
@@ -40,7 +70,8 @@ export class WebSerialTransport implements ITransport {
   private connecting: Promise<void> | null = null;
   private closing: Promise<void> | null = null;
   private disconnectRequested = false;
-  private writing = false;
+  /** Session whose pumpWrites() currently owns the writer (null when idle). Scoped so a wedged old session cannot block a new one. */
+  private writingSid: number | null = null;
   private writeQueue: WriteItem[] = [];
   private readonly encoder = new TextEncoder();
   private readonly lineCbs = new Set<(line: string) => void>();
@@ -145,39 +176,61 @@ export class WebSerialTransport implements ITransport {
    * Frames go through an application-level queue with one active writer.write(). A STOP evicts every
    * queued, not-yet-written non-STOP frame (rejecting it) so it is the next frame on the wire.
    */
-  sendLine(line: string): Promise<void> {
+  sendLine(line: string, options?: SendOptions): Promise<void> {
     const v = validateOutgoingLine(line);
     if (!v.ok) return Promise.reject(new Error(`Invalid outgoing line: ${v.reason}`));
     if (!this.connected || !this.writer) return Promise.reject(new Error('Transport is not connected'));
     const isStop = /^STOP(?:[ \t]|$)/i.test(line.trim());
+    const signal = isStop ? undefined : options?.signal; // STOP is never cancellable
+    if (signal?.aborted) return Promise.reject(new Error('Write aborted'));
     const bytes = this.encoder.encode(line + '\n');
     const sid = this.sessionId;
     return new Promise<void>((resolve, reject) => {
-      const item: WriteItem = { bytes, isStop, sid, resolve, reject };
+      const item: WriteItem = { bytes, isStop, sid, resolve, reject, onWriteStart: options?.onWriteStart };
+      if (signal) {
+        const onAbort = (): void => {
+          const idx = this.writeQueue.indexOf(item);
+          item.cleanupAbort?.();
+          item.cleanupAbort = undefined;
+          if (idx >= 0) {
+            this.writeQueue.splice(idx, 1); // still queued: it never reaches the wire
+            item.reject(new Error('Write aborted'));
+          } // already handed to the writer: its outcome is genuinely uncertain, let it finish
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        item.cleanupAbort = () => signal.removeEventListener('abort', onAbort);
+      }
       if (isStop) {
         const evicted = this.writeQueue.filter((q) => !q.isStop);
         this.writeQueue = this.writeQueue.filter((q) => q.isStop);
         this.writeQueue.push(item);
-        for (const q of evicted) q.reject(new Error('Preempted by STOP'));
+        for (const q of evicted) {
+          q.cleanupAbort?.();
+          q.cleanupAbort = undefined;
+          q.reject(new Error('Preempted by STOP'));
+        }
       } else {
         this.writeQueue.push(item);
       }
-      void this.pumpWrites();
+      void this.pumpWrites(sid);
     });
   }
 
-  private async pumpWrites(): Promise<void> {
-    if (this.writing) return;
-    this.writing = true;
+  private async pumpWrites(sid: number): Promise<void> {
+    if (this.writingSid === sid) return;
+    this.writingSid = sid;
     try {
-      while (this.writeQueue.length > 0) {
+      while (this.sessionId === sid && this.writeQueue.length > 0) {
         const item = this.writeQueue.shift() as WriteItem;
+        item.cleanupAbort?.();
+        item.cleanupAbort = undefined;
         const writer = this.writer;
         if (!this.connected || !writer || this.sessionId !== item.sid) {
           item.reject(new Error('Transport is not connected'));
           continue;
         }
         try {
+          item.onWriteStart?.();
           await writer.write(item.bytes);
           item.resolve();
         } catch (e) {
@@ -185,7 +238,7 @@ export class WebSerialTransport implements ITransport {
         }
       }
     } finally {
-      this.writing = false;
+      if (this.writingSid === sid) this.writingSid = null;
     }
   }
 
@@ -197,7 +250,9 @@ export class WebSerialTransport implements ITransport {
         const { value, done } = await reader.read();
         if (done) break;
         if (this.sessionId !== sid) break;
-        if (value && value.length > 0) this.emitLines(splitter.push(decoder.decode(value, { stream: true })));
+        if (value && value.length > 0) {
+          this.emitLines(splitter.push(decoder.decode(value, { stream: true })), sid);
+        }
       }
     } catch {
       /* abrupt disconnect / abort: fall through to teardown */
@@ -206,9 +261,12 @@ export class WebSerialTransport implements ITransport {
     }
   }
 
-  private emitLines(lines: string[]): void {
+  /** Stops delivering as soon as a callback ends the session (e.g. disconnect() inside onLine). */
+  private emitLines(lines: string[], sid: number): void {
     for (const line of lines) {
+      if (this.sessionId !== sid) return;
       for (const cb of [...this.lineCbs]) {
+        if (this.sessionId !== sid) return;
         try {
           cb(line);
         } catch {
@@ -229,8 +287,11 @@ export class WebSerialTransport implements ITransport {
     this.connected = false;
     this.sessionId++;
     const queued = this.writeQueue.splice(0);
-    for (const q of queued) q.reject(new Error('Transport disconnected'));
-    if (wasConnected) this.emitState(false);
+    for (const q of queued) {
+      q.cleanupAbort?.();
+      q.cleanupAbort = undefined;
+      q.reject(new Error('Transport disconnected'));
+    }
 
     const release = async (): Promise<void> => {
       try {
@@ -244,7 +305,15 @@ export class WebSerialTransport implements ITransport {
         /* ignore */
       }
       try {
-        await writer?.close();
+        if (writer) {
+          // abort() discards queued chunks (close() would flush them). Per WHATWG Streams it can still wait for
+          // an in-flight sink write, so the wait is bounded: a wedged USB-CDC must not block disconnect/reconnect.
+          const done =
+            typeof writer.abort === 'function'
+              ? writer.abort(new Error('Transport disconnected'))
+              : writer.close();
+          await settleWithin(done, WRITER_RELEASE_TIMEOUT_MS);
+        }
       } catch {
         /* ignore */
       }
@@ -262,7 +331,10 @@ export class WebSerialTransport implements ITransport {
     const closing = release().finally(() => {
       if (this.closing === closing) this.closing = null;
     });
+    // Publish the closing barrier BEFORE notifying, so a synchronous connect() inside onStateChange(false)
+    // awaits it instead of opening a port while the old one is still being released.
     this.closing = closing;
+    if (wasConnected) this.emitState(false);
     return closing;
   }
 

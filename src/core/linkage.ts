@@ -37,8 +37,11 @@ export function solveDipAngleDeg(q3Deg: number, config: LinkageConfig): number {
   switch (config.type) {
     case 'none':
       return 0;
-    case 'linear':
-      return config.ratio * q3Deg + (config.offsetDeg ?? 0);
+    case 'linear': {
+      const offset = config.offsetDeg ?? 0;
+      if (!Number.isFinite(config.ratio) || !Number.isFinite(offset)) return 0;
+      return config.ratio * q3Deg + offset;
+    }
     case 'four_bar':
       return solveFourBar(q3Deg, config);
   }
@@ -48,13 +51,22 @@ function solveFourBar(
   q3Deg: number,
   cfg: Extract<LinkageConfig, { type: 'four_bar' }>,
 ): number {
-  const { aMm: a, r3Mm: r3, r4Mm: r4 } = cfg;
-  // Degenerate / non-physical link lengths: no coupling information, fall back to q4 = q3.
-  if (!Number.isFinite(a) || !Number.isFinite(r3) || !Number.isFinite(r4) || !(r3 > 0) || !(r4 > 0)) {
+  const { aMm: a, r3Mm: r3, r4Mm: r4, q3ZeroDeg, q4ZeroDeg } = cfg;
+  // Degenerate / non-physical link lengths or non-finite zero angles: fall back to q4 = q3.
+  if (
+    !Number.isFinite(a) ||
+    !Number.isFinite(r3) ||
+    !Number.isFinite(r4) ||
+    !Number.isFinite(q3ZeroDeg) ||
+    !Number.isFinite(q4ZeroDeg) ||
+    !(a > 0) ||
+    !(r3 > 0) ||
+    !(r4 > 0)
+  ) {
     return q3Deg;
   }
-  const q30 = cfg.q3ZeroDeg * DEG;
-  const q40 = cfg.q4ZeroDeg * DEG;
+  const q30 = q3ZeroDeg * DEG;
+  const q40 = q4ZeroDeg * DEG;
 
   // Length of the coupler (floating) link, fixed by the zero configuration.
   const bx = a - r4 * Math.cos(q40) + r3 * Math.cos(q30);
@@ -76,10 +88,7 @@ function solveFourBar(
   // Assembly branch: pick the asin branch that reproduces q4(0) = 0 for this configuration.
   const phi0 = Math.atan2(2 * r4 * (a + r3 * Math.cos(q30)), 2 * r3 * r4 * Math.sin(q30));
   const standardBranch = Math.cos(phi0 - q40) >= 0;
-  if (standardBranch) {
-    const q4 = phi - asinArg - q40;
-    return q4 / DEG;
-  }
-  const raw = phi - (Math.PI - asinArg) - q40;
+  const raw = standardBranch ? phi - asinArg - q40 : phi - (Math.PI - asinArg) - q40;
+  // Wrap to [-180, 180] so equivalent zero-angle representations (e.g. 30 vs 390 deg) agree.
   return Math.atan2(Math.sin(raw), Math.cos(raw)) / DEG;
 }

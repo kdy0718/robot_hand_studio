@@ -68,6 +68,12 @@ describe('LineSplitter', () => {
     expect(s.push('123456789\nok\n')).toEqual(['ok']);
   });
 
+  it('counts UTF-16 code units exactly: a surrogate pair that would exceed the bound is rejected', () => {
+    const s = new LineSplitter(4);
+    expect(s.push('abc\u{1F600}\nok\n')).toEqual(['ok']); // 3 + 2 units = 5 > 4: frame dropped
+    expect(s.push('ab\u{1F600}\n')).toEqual(['ab\u{1F600}']); // 2 + 2 units = 4: accepted
+  });
+
   it('reset() clears an in-progress overflow', () => {
     const s = new LineSplitter(4);
     s.push('toolong');
@@ -372,3 +378,152 @@ describe('WebSerialTransport sessions and write preemption', () => {
     await d;
   });
 });
+
+describe('WebSerialTransport hardening (second audit)', () => {
+  function gatedPort(opts: { abortable?: boolean } = {}): {
+    port: SerialPort;
+    gate: { promise: Promise<void>; release: () => void };
+    writerAbort: ReturnType<typeof vi.fn>;
+    close: ReturnType<typeof vi.fn>;
+    chunks: string[];
+    feed: (s: string) => void;
+  } {
+    const gate = deferred();
+    const chunks: string[] = [];
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const readable = new ReadableStream<Uint8Array>({
+      start(c) {
+        ctrl = c;
+      },
+    });
+    let first = true;
+    const writable = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        if (first) {
+          first = false;
+          await gate.promise;
+        }
+        chunks.push(new TextDecoder().decode(chunk));
+      },
+    });
+    const close = vi.fn(async () => {});
+    const port = {
+      open: vi.fn(async () => {}),
+      setSignals: vi.fn(async () => {}),
+      close,
+      readable,
+      writable,
+    } as unknown as SerialPort;
+    const writerAbort = vi.fn();
+    if (opts.abortable) {
+      const orig = writable.getWriter.bind(writable);
+      (writable as unknown as { getWriter: () => unknown }).getWriter = () => {
+        const w = orig();
+        const origAbort = w.abort.bind(w);
+        w.abort = (reason?: unknown) => {
+          writerAbort(reason);
+          return origAbort(reason);
+        };
+        return w;
+      };
+    }
+    return { port, gate, writerAbort, close, chunks, feed: (s) => ctrl.enqueue(new TextEncoder().encode(s)) };
+  }
+
+  it('disconnect() aborts a stalled writer instead of waiting for it, and the next session still writes', async () => {
+    const g = gatedPort({ abortable: true });
+    const second = makeFakePort();
+    const ports = [g.port, second.port];
+    const t = new WebSerialTransport({ requestPort: async () => ports.shift() as SerialPort });
+    await t.connect();
+    const stalled = t.sendLine('POS 1 0 1 1');
+    void stalled.catch(() => undefined);
+    await t.disconnect(); // must resolve although the first write never completes
+    expect(g.writerAbort).toHaveBeenCalledTimes(1);
+    await t.connect();
+    await t.sendLine('STOP');
+    expect(second.written()).toBe('STOP\n');
+    await t.disconnect();
+  });
+
+  it('a synchronous connect() inside onStateChange(false) waits for the old port to close', async () => {
+    const first = makeFakePort();
+    const second = makeFakePort();
+    const closeGate = deferred();
+    first.close.mockImplementation(() => closeGate.promise);
+    const ports = [first.port, second.port];
+    const t = new WebSerialTransport({ requestPort: async () => ports.shift() as SerialPort });
+    let reconnect: Promise<void> | null = null;
+    await t.connect();
+    t.onStateChange((c) => {
+      if (!c && !reconnect) reconnect = t.connect();
+    });
+    const d = t.disconnect();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(second.open).not.toHaveBeenCalled(); // still waiting for the old port to be released
+    closeGate.release();
+    await d;
+    await reconnect;
+    expect(second.open).toHaveBeenCalledTimes(1);
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(t.isConnected()).toBe(true);
+    await t.disconnect();
+  });
+
+  it('disconnect() inside onLine on line 1 of a multi-line chunk suppresses line 2', async () => {
+    const g = gatedPort();
+    g.gate.release();
+    const t = new WebSerialTransport({ requestPort: async () => g.port });
+    const lines: string[] = [];
+    await t.connect();
+    t.onLine((l) => {
+      lines.push(l);
+      if (l === 'one') void t.disconnect();
+    });
+    g.feed('one\ntwo\nthree\n');
+    await vi.waitFor(() => expect(t.isConnected()).toBe(false));
+    expect(lines).toEqual(['one']);
+  });
+
+  it('aborting SendOptions.signal removes an unsent item from the write queue', async () => {
+    const g = gatedPort();
+    const t = new WebSerialTransport({ requestPort: async () => g.port });
+    await t.connect();
+    const inFlight = t.sendLine('POS 1 0 1 1'); // takes the writer and stalls on the gate
+    const ctl = new AbortController();
+    const started = vi.fn();
+    const queued = t.sendLine('POS 2 0 2 2', { signal: ctl.signal, onWriteStart: started });
+    const rej = expect(queued).rejects.toThrow(/aborted/i);
+    ctl.abort();
+    await rej;
+    g.gate.release();
+    await inFlight;
+    await vi.waitFor(() => expect(g.chunks).toEqual(['POS 1 0 1 1\n']));
+    expect(started).not.toHaveBeenCalled();
+    await t.disconnect();
+  });
+
+  it('onWriteStart fires when the bytes reach the writer; an already-aborted signal rejects immediately', async () => {
+    const fake = makeFakePort();
+    const { t } = await connected(fake);
+    const started = vi.fn();
+    await t.sendLine('STATUS', { onWriteStart: started });
+    expect(started).toHaveBeenCalledTimes(1);
+    const ctl = new AbortController();
+    ctl.abort();
+    await expect(t.sendLine('STATUS', { signal: ctl.signal })).rejects.toThrow(/aborted/i);
+    await t.disconnect();
+  });
+
+  it('a STOP is never cancellable by a signal', async () => {
+    const fake = makeFakePort();
+    const { t } = await connected(fake);
+    const ctl = new AbortController();
+    ctl.abort();
+    await t.sendLine('STOP', { signal: ctl.signal });
+    expect(fake.written()).toBe('STOP\n');
+    await t.disconnect();
+  });
+});
+

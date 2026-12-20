@@ -3,7 +3,7 @@ import { NodeStore } from '../src/core/nodeStore';
 import { ArbiterError, CommandArbiter } from '../src/protocol/arbiter';
 import { parseLine } from '../src/protocol/parser';
 import { MockHandTransport, type MockHandOptions } from '../src/transport/mockHand';
-import type { ITransport } from '../src/transport/types';
+import type { ITransport, SendOptions, TransportKind } from '../src/transport/types';
 
 interface Rig {
   mock: MockHandTransport;
@@ -204,9 +204,13 @@ describe('P2 POS / RAW coalescing and limits', () => {
 // ---- helpers for host-side-only paths (no hub replies) -------------------------------------------
 
 class SilentTransport implements ITransport {
-  readonly kind = 'mock' as const;
+  /** 'serial' models a transport whose writes may sit in a queue before reaching the wire. */
+  kind: TransportKind = 'mock';
   readonly sentLines: string[] = [];
   failNext: Error | null = null;
+  /** Hold every write until released (a stalled writer). Written lines are recorded only on release. */
+  stall = false;
+  private held: Array<{ line: string; options?: SendOptions; resolve: () => void; reject: (e: Error) => void }> = [];
   private connected = false;
   private readonly lineCbs = new Set<(l: string) => void>();
   private readonly stateCbs = new Set<(c: boolean) => void>();
@@ -223,18 +227,53 @@ class SilentTransport implements ITransport {
   }
   /** When set, the next sendLine() waits for this promise before it is recorded (a stalled writer). */
   gate: Promise<void> | null = null;
-  async sendLine(line: string): Promise<void> {
+  async sendLine(line: string, options?: SendOptions): Promise<void> {
+    if (options?.signal?.aborted) throw new Error('Write aborted');
     if (this.failNext) {
       const e = this.failNext;
       this.failNext = null;
       throw e;
+    }
+    if (this.stall) {
+      // Queued, not yet on the wire: an abort removes it, otherwise release() writes it later.
+      return new Promise<void>((resolve, reject) => {
+        const item = { line, options, resolve, reject };
+        this.held.push(item);
+        options?.signal?.addEventListener(
+          'abort',
+          () => {
+            const i = this.held.indexOf(item);
+            if (i >= 0) {
+              this.held.splice(i, 1);
+              reject(new Error('Write aborted'));
+            }
+          },
+          { once: true },
+        );
+      });
     }
     if (this.gate) {
       const g = this.gate;
       this.gate = null;
       await g;
     }
+    options?.onWriteStart?.();
     this.sentLines.push(line);
+  }
+  /** Lines currently held back by `stall`. */
+  heldLines(): string[] {
+    return this.held.map((h) => h.line);
+  }
+  /** Stops stalling and flushes held writes to the wire in order (STOP frames first, like the real queue). */
+  release(): void {
+    this.stall = false;
+    const items = this.held.splice(0);
+    items.sort((a, b) => Number(/^STOP/.test(b.line)) - Number(/^STOP/.test(a.line)));
+    for (const h of items) {
+      h.options?.onWriteStart?.();
+      this.sentLines.push(h.line);
+      h.resolve();
+    }
   }
   onLine(cb: (l: string) => void): () => void {
     this.lineCbs.add(cb);
@@ -1298,6 +1337,364 @@ describe('remediation: mock hub contract alignment', () => {
     await r.mock.sendLine('CAL NUDGE 1 A 200 100');
     await r.mock.sendLine('CAL NUDGE 1 A 200 100');
     expect(r.lines.some((l) => /cmd=NUDGE status=ERR_NOT_STOPPED code=1 /.test(l))).toBe(true);
+  });
+});
+
+
+describe('second audit: stale replies, STOP waiters and event order', () => {
+  it('a replacement sgzeroAndSave pumped after drain expiry completes SAVED on its own ACKs', async () => {
+    const { t, arb } = await silentRig();
+    await arb.setTargetNode(1);
+    void arb.sgzeroAndSave(1, 5);
+    await vi.advanceTimersByTimeAsync(0);
+    await arb.setTargetNode(2); // abandon the in-flight SGZERO without STOP -> slot drains
+    await arb.setTargetNode(1);
+    const fresh = track(arb.sgzeroAndSave(1, 6));
+    await vi.advanceTimersByTimeAsync(2100); // drain deadline passes; the replacement SGZERO is pumped
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toEqual(['SGZERO 1 5', 'SGZERO 1 6']);
+    t.emit('@TUNE id=1 cmd=SGZERO txn=2 result=ACK'); // must NOT be swallowed as stale
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines).toContain('SAVE 1');
+    t.emit('@TUNE id=1 cmd=SAVE txn=3 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.value).toMatchObject({ outcome: 'SAVED', persisted: true });
+  });
+
+  it('retrying a tune immediately after a host TIMEOUT succeeds on the retry ACK', async () => {
+    const { t, arb } = await silentRig();
+    const first = track(arb.pwm(1, 'A', 1, 2));
+    await vi.advanceTimersByTimeAsync(2010);
+    expect(first.value).toMatchObject({ result: 'TIMEOUT', source: 'host' });
+    const retry = track(arb.pwm(1, 'A', 1, 2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines.filter((l) => l.startsWith('PWM 1'))).toHaveLength(2);
+    t.emit('@TUNE id=1 cmd=PWM txn=7 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retry.value).toMatchObject({ result: 'ACK', confirmed: true });
+  });
+
+  it('an SG stage timeout does not swallow the replacement sequence ACK', async () => {
+    const { t, arb } = await silentRig();
+    const old = track(arb.sgzeroAndSave(1, 5));
+    await vi.advanceTimersByTimeAsync(4010);
+    expect(old.value?.outcome).toBe('SGZERO_TIMEOUT');
+    const fresh = track(arb.sgzeroAndSave(1, 6));
+    await vi.advanceTimersByTimeAsync(0);
+    t.emit('@TUNE id=1 cmd=SGZERO txn=9 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sentLines).toContain('SAVE 1');
+    t.emit('@TUNE id=1 cmd=SAVE txn=10 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fresh.value?.outcome).toBe('SAVED');
+  });
+
+  it('an unsettled STOP ALL with no online nodes does not steal the reply of a later targeted STOP', async () => {
+    const { t, arb } = await silentRig([]);
+    const all = track(arb.emergencyStop()); // expected = [] -> stays unsettled for 2000 ms
+    const one = track(arb.emergencyStop(1));
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(one.value).toMatchObject({ confirmed: true, outcome: 'ACK', expected: [1] });
+    expect(all.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(all.value).toMatchObject({ confirmed: false, outcome: 'NO_ONLINE_NODES' });
+  });
+
+  it('emergencyStop(ALL) inside a store subscriber on the first telemetry of node 3 includes node 3', async () => {
+    const t = new SilentTransport();
+    const store = new NodeStore(() => Date.now());
+    const arb = new CommandArbiter(t, { store });
+    await arb.connect();
+    t.emit(telemLine(1));
+    t.emit(telemLine(2));
+    let stop: ReturnType<typeof track<Awaited<ReturnType<CommandArbiter['emergencyStop']>>>> | null = null;
+    store.subscribe((n) => {
+      if (n.id === 3 && !stop) stop = track(arb.emergencyStop());
+    });
+    t.emit(telemLine(3));
+    await vi.advanceTimersByTimeAsync(0);
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    t.emit('@TUNE id=2 cmd=STOP txn=2 result=ACK');
+    t.emit('@TUNE id=3 cmd=STOP txn=3 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    const s = stop as unknown as { value?: { expected: number[]; confirmed: boolean } } | null;
+    expect(s?.value?.expected).toEqual([1, 2, 3]);
+    expect(s?.value?.confirmed).toBe(true);
+  });
+
+  it('a store subscriber sees tune/cal state already applied (arbiter updates first)', async () => {
+    const t = new SilentTransport();
+    const store = new NodeStore(() => Date.now());
+    const arb = new CommandArbiter(t, { store });
+    await arb.connect();
+    const e = track(arb.calEnter(1, 'A'));
+    let seen: boolean | null = null;
+    store.subscribe((n) => {
+      if (n.lastCal) seen = e.done;
+    });
+    t.emit('@CAL id=1 axis=A cmd=ENTER status=CAL_OK code=0 mask=0 point=0 plane=0 bx=0 by=0 bz=0 deg=0');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(seen).not.toBeNull();
+    expect(e.value?.ok).toBe(true);
+  });
+});
+
+describe('second audit: P2 re-entrancy and jog destination', () => {
+  it('a re-entrant emergencyStop() during flushP2() stops the remaining buffered POS/RAW frames', async () => {
+    const r = await rig();
+    await r.advance(150);
+    r.arb.armMotion();
+    let fired = false;
+    r.mock.onLine((l) => {
+      if (!fired && l.startsWith('POS F1')) {
+        fired = true;
+        void r.arb.emergencyStop();
+      }
+    });
+    r.arb.pos(1, 0, 10, 10);
+    r.arb.pos(2, 0, 20, 20);
+    r.arb.raw(3, 5, 5);
+    await r.advance(100);
+    expect(fired).toBe(true);
+    expect(sent(r, 'POS 1')).toHaveLength(1);
+    expect(sent(r, 'POS 2')).toEqual([]);
+    expect(sent(r, 'RAW')).toEqual([]);
+    expect(r.arb.getArmState()).toBe('DISARMED');
+  });
+
+  it('under backpressure P2 stays coalesced (one write in flight per key) and disarm evicts unsent frames', async () => {
+    const { t, arb } = await silentRig();
+    t.kind = 'serial';
+    arb.armMotion();
+    t.stall = true;
+    arb.pos(1, 0, 1, 1);
+    await vi.advanceTimersByTimeAsync(100); // POS 1 1 is now held in the transport queue
+    for (let i = 2; i <= 6; i++) {
+      arb.pos(1, 0, i, i);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(t.heldLines()).toEqual(['POS 1 0 1 1']); // later setpoints were coalesced, not piled up
+    await arb.disarmMotion();
+    expect(t.heldLines()).toEqual([]); // unsent motion frame evicted on disarm
+    t.release();
+    expect(t.sentLines.filter((l) => l.startsWith('POS'))).toEqual([]);
+  });
+
+  it('setMode(2, IDLE) and calExit(2) cancel a retargeting startJog(2); setMode(3, IDLE) does not', async () => {
+    const cases: Array<[string, (arb: CommandArbiter) => void, boolean]> = [
+      ['setMode(2,IDLE)', (arb) => void arb.setMode(2, 'IDLE'), false],
+      ['calExit(2)', (arb) => void arb.calExit(2), false],
+      ['setMode(3,IDLE)', (arb) => void arb.setMode(3, 'IDLE'), true],
+    ];
+    for (const [name, act, shouldStart] of cases) {
+      const { t, arb } = await silentRig();
+      arb.armMotion();
+      await arb.startJog(1, 'A', 100);
+      let release!: () => void;
+      t.gate = new Promise<void>((res) => {
+        release = res;
+      });
+      const start = arb.startJog(2, 'A', 100); // retarget, suspended on the release write of jog 1
+      await vi.advanceTimersByTimeAsync(0);
+      act(arb);
+      release();
+      await start.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(t.sentLines.includes('CAL JOG 2 A 100'), name).toBe(shouldStart);
+      expect(arb.isJogActive(), name).toBe(shouldStart);
+    }
+  });
+});
+
+describe('second audit: CAL quarantine and serial backpressure', () => {
+  const ENTER_OK = '@CAL id=1 axis=A cmd=ENTER status=CAL_OK code=0 mask=0 point=0 plane=0 bx=0 by=0 bz=0 deg=0';
+
+  it('a purged in-flight CAL reply before STOP does not confirm a retry; a post-STOP retry succeeds', async () => {
+    const { t, arb } = await silentRig();
+    const old = track(arb.calEnter(1, 'A'));
+    void arb.emergencyStop(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(old.value).toMatchObject({ ok: false, status: 'PURGED' });
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    const retry = track(arb.calEnter(1, 'A'));
+    t.emit(ENTER_OK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retry.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+
+    const { t: t2, arb: arb2 } = await silentRig();
+    const old2 = track(arb2.calEnter(1, 'A'));
+    void arb2.emergencyStop(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(old2.value?.status).toBe('PURGED');
+    const retry2 = track(arb2.calEnter(1, 'A')); // issued BEFORE the node confirmed STOP
+    t2.emit(ENTER_OK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retry2.done).toBe(false); // the late reply of the purged command is swallowed
+  });
+
+  it('a CAL command queued behind a stalled writer that times out never reaches the wire', async () => {
+    const { t, arb } = await silentRig();
+    t.kind = 'serial';
+    arb.armMotion();
+    t.stall = true;
+    const nudge = track(arb.calNudge(1, 'A', 100, 50));
+    await vi.advanceTimersByTimeAsync(810);
+    expect(nudge.value).toMatchObject({ ok: false, status: 'TIMEOUT' });
+    expect(t.heldLines()).toEqual([]); // evicted from the transport queue
+    t.release();
+    expect(t.sentLines.filter((l) => l.startsWith('CAL NUDGE'))).toEqual([]);
+  });
+
+  it('a CAL reply cannot resolve a request whose frame has not been written yet', async () => {
+    const { t, arb } = await silentRig();
+    t.kind = 'serial';
+    t.stall = true;
+    const e = track(arb.calEnter(1, 'A'));
+    t.emit(ENTER_OK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(e.done).toBe(false);
+    t.release();
+    t.emit(ENTER_OK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(e.value?.ok).toBe(true);
+  });
+
+  it('a cancelled queued SGZERO/SAVE never reaches the serial writer', async () => {
+    const { t, arb } = await silentRig();
+    t.kind = 'serial';
+    await arb.setTargetNode(1);
+    t.stall = true;
+    void arb.pwm(1, 'A', 1, 2); // occupies the slot (held in the writer)
+    const sg = track(arb.sgzeroAndSave(1, 5)); // SGZERO queued behind it in the arbiter
+    await arb.setTargetNode(2); // cancels the sequence
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sg.value?.outcome).toBe('CANCELLED');
+    t.release();
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO') || l.startsWith('SAVE'))).toEqual([]);
+  });
+
+  it('armMotion() stays BUSY while a STOP write is stalled past the host window, and after a write error', async () => {
+    const { t, arb } = await silentRig();
+    t.kind = 'serial';
+    t.stall = true;
+    const stop = track(arb.emergencyStop());
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(stop.value).toMatchObject({ confirmed: false, outcome: 'TIMEOUT' });
+    expect(() => arb.armMotion()).toThrow(/pending/); // STOP still not on the wire
+    t.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(() => arb.armMotion()).not.toThrow();
+
+    const { t: t2, arb: arb2 } = await silentRig();
+    t2.failNext = new Error('port closed');
+    const bad = track(arb2.emergencyStop());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bad.value).toMatchObject({ confirmed: false, outcome: 'WRITE_ERROR' });
+    expect(() => arb2.armMotion()).toThrow(/pending/); // the hub may not have been stopped
+  });
+});
+
+describe('second audit: mock hub CAL re-entry and PID limits', () => {
+  it('CAL ENTER re-entry during an active NUDGE clears calBusy so later CAP works', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    await r.mock.sendLine('CAL NUDGE 1 A 200 100'); // calBusy = true
+    expect(r.mock.getNode(1)?.calBusy).toBe(true);
+    await r.mock.sendLine('CAL ENTER 1 A'); // re-entry bumps the token and cancels the NUDGE completion
+    expect(r.mock.getNode(1)?.calBusy).toBe(false);
+    await r.advance(200);
+    expect(r.mock.getNode(1)?.calBusy).toBe(false);
+    const cap = track(r.arb.calCap(1, 'A', 45));
+    await r.advance(150);
+    expect(cap.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+  });
+
+  it('CAL ENTER re-entry during a CAP or SAVE also clears calBusy', async () => {
+    for (const sub of ['CAP 1 A 45', 'SAVE 1 A']) {
+      const r = await rig();
+      void r.arb.calEnter(1, 'A');
+      await r.advance(100);
+      await r.mock.sendLine('CAL ' + sub);
+      expect(r.mock.getNode(1)?.calBusy, sub).toBe(true);
+      await r.mock.sendLine('CAL ENTER 1 A');
+      expect(r.mock.getNode(1)?.calBusy, sub).toBe(false);
+    }
+  });
+
+  it('a cross-axis CAL JOG clears the previous axis drive', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    void r.arb.calEnter(1, 'A');
+    await r.advance(100);
+    await r.mock.sendLine('CAL JOG 1 A 300');
+    await r.advance(20);
+    expect(r.mock.getNode(1)?.pwm[0]).toBe(300);
+    await r.mock.sendLine('CAL JOG 1 B 200');
+    expect(r.mock.getNode(1)?.pwm[0]).toBe(0);
+    await r.advance(20);
+    expect(r.mock.getNode(1)?.pwm[0]).toBe(0);
+    expect(r.mock.getNode(1)?.pwm[1]).toBe(200);
+    await r.mock.sendLine('CAL JOG 1 B 0');
+    await r.advance(20);
+    const cap = track(r.arb.calCap(1, 'A', 0)); // axisMoving must not be wedged by the stale A drive
+    await r.advance(150);
+    expect(cap.value).toMatchObject({ ok: true, status: 'CAL_OK' });
+  });
+
+  it('max_pwm = 0 produces zero PID motion and zero reported PWM', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    await r.arb.setMode(1, 'PID');
+    r.arb.pos(1, 0, 90, 90, 0);
+    await r.advance(1000);
+    const n = r.mock.getNode(1);
+    expect(n?.pos).toEqual([0, 0]);
+    expect(n?.pwm).toEqual([0, 0]);
+  });
+
+  it('a reduced max_pwm slows convergence proportionally', async () => {
+    const fast = await rig();
+    const slow = await rig();
+    for (const [r, pwm] of [[fast, 1000], [slow, 250]] as const) {
+      r.arb.armMotion();
+      await r.arb.setMode(1, 'PID');
+      r.arb.pos(1, 0, 90, 90, pwm);
+      await r.advance(300);
+    }
+    expect(slow.mock.getNode(1)?.pos[0] ?? 0).toBeLessThan((fast.mock.getNode(1)?.pos[0] ?? 0) / 2);
+  });
+
+  it('PID clamps the target to LIM and reports no outward drive at the endpoint', async () => {
+    const r = await rig();
+    await r.advance(150);
+    const lim = track(r.arb.lim(1, 'A', 10, 60));
+    await r.advance(100);
+    expect(lim.value?.result).toBe('ACK');
+    r.arb.armMotion();
+    await r.arb.setMode(1, 'PID');
+    r.arb.pos(1, 0, 110, 0);
+    await r.advance(3000);
+    const n = r.mock.getNode(1);
+    expect(n?.pos[0]).toBeGreaterThan(55);
+    expect(n?.pos[0]).toBeLessThanOrEqual(60);
+    expect(n?.pwm[0]).toBe(0); // at the upper limit: outward drive zeroed
+    r.arb.pos(1, 0, 0, 0); // target below lim_min: clamped to 10
+    await r.advance(3000);
+    expect(r.mock.getNode(1)?.pos[0]).toBeGreaterThanOrEqual(10);
+    expect(r.mock.getNode(1)?.pos[0]).toBeLessThan(12);
+    expect(r.mock.getNode(1)?.pwm[0]).toBe(0);
+  });
+
+  it('pwm() allows equality after wire rounding and rejects min > max; lim() needs a strict gap', async () => {
+    const { arb } = await silentRig();
+    expect(() => arb.pwm(1, 'B', 5, 5.00001)).not.toThrow();
+    expect(() => arb.pwm(1, 'B', 5, 5)).not.toThrow();
+    expect(() => arb.pwm(1, 'B', 5.0001, 5)).toThrow(ArbiterError);
+    expect(() => arb.lim(1, 'B', 10, 10.00001)).toThrow(ArbiterError);
+    expect(() => arb.lim(1, 'B', 10, 10.0001)).not.toThrow();
   });
 });
 
