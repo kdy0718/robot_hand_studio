@@ -1,254 +1,303 @@
-// Stage 2 live 3D preview shell. Fully offline: local PoseEngine + VisualInterpolator drive the HandViewer.
-// No transport, arbiter or hardware command is created here (Control/Calibration/Graph/Layout tabs: Stage 3).
+// Stage 3 composition root: 4-tab studio shell, ONE HandViewer / WebGL context, one rAF loop.
+// transport -> CommandArbiter(store) -> NodeStore is wired inside HardwareSession (single ingest path).
+// Layout Lab never receives the session; Control & Twin components only receive the HardwareSession facade.
 
 import './style.css';
-import { GraspWorkerClient, AnalysisCancelledError } from './analysis/graspWorkerClient';
-import type { InterferenceResult, TestObject, WorkspaceResult } from './analysis/graspAnalyzer';
-import type { GraspTask, GraspTaskResult } from './analysis/graspTasks';
+import { GraspWorkerClient } from './analysis/graspWorkerClient';
 import { VisualInterpolator } from './core/interpolator';
+import type { JointAngles } from './core/kinematics';
 import { PoseEngine } from './core/poseEngine';
-import { loadProfileByPath, type HandProfile } from './core/profileSchema';
+import { loadProfileByPath, type HandProfile, type PoseTarget, type PoseTargets } from './core/profileSchema';
 import { HandViewer } from './viewer/handViewer';
+import type { LinkStatusInput } from './viewer/statusColors';
+import { AppShell } from './ui/AppShell';
+import { Calibration } from './ui/Calibration';
+import { ControlTable } from './ui/ControlTable';
+import { EstopBar } from './ui/EstopBar';
+import { LayoutLab } from './ui/LayoutLab';
+import { PoseEditor } from './ui/PoseEditor';
+import { RawCLI } from './ui/RawCLI';
+import { RealtimeGraph } from './ui/RealtimeGraph';
+import { el } from './ui/dom';
+import { HardwareSession } from './ui/hardwareSession';
+import { PoseStreamer, type TelemetryAngles } from './ui/poseStreamer';
+import { isTelemFresh } from './ui/uiGating';
 
 const PROFILES = [
   { id: '3f_human', label: '3F Human', path: 'profiles/3f_human.json' },
   { id: '3f_sym120', label: '3F Sym 120', path: 'profiles/3f_sym120.json' },
 ] as const;
 
-const TEST_OBJECT: TestObject = { kind: 'sphere', centerMm: [30, 0, 80], radiusMm: 22 };
-const SAMPLE_INTERVAL_MS = 50; // preview telemetry cadence (variable dt is measured, not assumed)
+const SAMPLE_INTERVAL_MS = 50;
+const UI_INTERVAL_MS = 100;
 
-const app = document.querySelector<HTMLDivElement>('#app')!;
-app.innerHTML = `
-  <main class="stage-shell">
-    <header class="topbar">
-      <h1>Robot Hand Studio</h1>
-      <span class="badge">Stage 2</span>
-      <label class="field">Profile <select id="profile-select"></select></label>
-      <label class="field">Preset <select id="preset-select"></select></label>
-      <button id="toggle-ghost" type="button" aria-pressed="true">Ghost Target</button>
-      <button id="toggle-workspace" type="button" aria-pressed="false">Workspace Overlay</button>
-      <button id="toggle-object" type="button" aria-pressed="false">Test Object</button>
-      <button id="reload-meshes" type="button">Reload Meshes</button>
-      <span class="spacer"></span>
-      <div class="metrics" aria-label="Layout metrics">
-        <span>J <b id="m-j">-</b></span>
-        <span>Overlap <b id="m-overlap">-</b> cm3</span>
-        <span>Interference <b id="m-interf">-</b></span>
-        <span>Grasp <b id="m-grasp">-</b></span>
-      </div>
-    </header>
-    <section id="viewport" class="viewport"></section>
-    <footer id="statusline" class="statusline">Loading profile...</footer>
-  </main>
-`;
+const cloneTargets = (t: PoseTargets): PoseTargets => JSON.parse(JSON.stringify(t)) as PoseTargets;
 
-const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
-const profileSelect = $<HTMLSelectElement>('profile-select');
-const presetSelect = $<HTMLSelectElement>('preset-select');
-const statusLine = $<HTMLElement>('statusline');
-const toggles = {
-  ghost: $<HTMLButtonElement>('toggle-ghost'),
-  workspace: $<HTMLButtonElement>('toggle-workspace'),
-  object: $<HTMLButtonElement>('toggle-object'),
-};
+async function main(): Promise<void> {
+  const root = document.querySelector<HTMLDivElement>('#app');
+  if (!root) throw new Error('#app not found');
+  const shell = new AppShell(root);
+  const say = (text: string, error = false): void => shell.setStatus(text, error);
 
-for (const p of PROFILES) profileSelect.add(new Option(p.label, p.id));
-
-const viewer = new HandViewer($<HTMLElement>('viewport'));
-const interpolator = new VisualInterpolator({ timeConstantMs: 80 });
-const poseEngine = new PoseEngine();
-const analysis = new GraspWorkerClient();
-
-let profile: HandProfile | null = null;
-let workspace: WorkspaceResult | null = null;
-let interference: InterferenceResult | null = null;
-let loadToken = 0;
-let analysisToken = 0;
-let graspToken = 0;
-
-function setStatus(text: string, isError = false): void {
-  statusLine.textContent = text;
-  statusLine.classList.toggle('error', isError);
-}
-
-function setMetric(id: string, text: string, warn = false): void {
-  const el = $<HTMLElement>(id);
-  el.textContent = text;
-  el.classList.toggle('warn', warn);
-}
-
-function isOn(btn: HTMLButtonElement): boolean {
-  return btn.getAttribute('aria-pressed') === 'true';
-}
-
-function flip(btn: HTMLButtonElement): boolean {
-  const next = !isOn(btn);
-  btn.setAttribute('aria-pressed', String(next));
-  return next;
-}
-
-function fmt(n: number, digits: number): string {
-  return Number.isFinite(n) ? n.toFixed(digits) : '-';
-}
-
-function refreshOverlays(): void {
-  viewer.setWorkspaceOverlay(isOn(toggles.workspace) ? workspace : null);
-  viewer.setInterferenceRings(isOn(toggles.workspace) ? interference : null);
-  viewer.setTestObject(isOn(toggles.object) ? TEST_OBJECT : null);
-}
-
-/**
- * Runs one analysis task. If the worker failed to start asynchronously (the client then switched itself to
- * direct mode and rejected the in-flight request), retry the same task once in direct mode instead of dropping it.
- */
-async function runTask(task: GraspTask): Promise<GraspTaskResult> {
-  const startedOnWorker = analysis.isUsingWorker;
+  const first = PROFILES[0];
+  let profile: HandProfile;
   try {
-    return await analysis.run(task);
+    profile = await loadProfileByPath(first.path);
   } catch (err) {
-    if (!(err instanceof AnalysisCancelledError) && startedOnWorker && !analysis.isUsingWorker) {
-      return analysis.run(task);
-    }
-    throw err;
-  }
-}
-
-/** Layout Lab metrics: computed in the worker on the loaded (immutable, read-only) profile. */
-async function runAnalysis(p: HandProfile): Promise<void> {
-  const lToken = loadToken;
-  const token = ++analysisToken;
-  ++graspToken;
-  const stale = (): boolean => token !== analysisToken || lToken !== loadToken;
-  setMetric('m-j', '...');
-  setMetric('m-overlap', '...');
-  setMetric('m-interf', '...');
-  setMetric('m-grasp', '-');
-  try {
-    const interf = await runTask({ kind: 'interference', profile: p });
-    if (stale() || interf.kind !== 'interference') return;
-    interference = interf.result;
-    setMetric('m-interf', String(interference.count), interference.count > 0);
-    const w = await runTask({ kind: 'workspace', profile: p, options: { voxelSizeMm: 6 } });
-    if (stale() || w.kind !== 'workspace') return;
-    workspace = w.result;
-    setMetric('m-j', fmt(workspace.opposabilityJ, 3) + (workspace.mode === 'symmetric' ? ' (sym)' : ''));
-    setMetric('m-overlap', fmt(workspace.totalOverlapCm3, 1));
-    refreshOverlays();
-    if (isOn(toggles.object)) void runGrasp(p);
-  } catch (err) {
-    if (err instanceof AnalysisCancelledError || stale()) return;
-    setStatus(`Analysis failed: ${err instanceof Error ? err.message : String(err)}`, true);
-  }
-}
-
-async function runGrasp(p: HandProfile): Promise<void> {
-  const lToken = loadToken;
-  const aToken = analysisToken;
-  const gToken = ++graspToken;
-  const stale = (): boolean =>
-    lToken !== loadToken || aToken !== analysisToken || gToken !== graspToken || !isOn(toggles.object);
-  try {
-    const g = await runTask({ kind: 'grasp', profile: p, testObject: TEST_OBJECT });
-    if (stale() || g.kind !== 'grasp') return;
-    setMetric('m-grasp', `${fmt(g.result.graspScore, 0)} (${g.result.contactCount})`);
-  } catch (err) {
-    if (err instanceof AnalysisCancelledError || stale()) return;
-    setStatus(`Grasp analysis failed: ${err instanceof Error ? err.message : String(err)}`, true);
-  }
-}
-
-function populatePresets(p: HandProfile): void {
-  presetSelect.length = 0;
-  for (const preset of poseEngine.listPresets()) presetSelect.add(new Option(preset.name, preset.id));
-  if (p.presets.length > 0) presetSelect.value = p.presets[0].id;
-}
-
-function selectPreset(id: string): void {
-  const target = poseEngine.getPreset(id);
-  if (!target) {
-    viewer.setGhostTarget(null);
+    say(`Profile load failed: ${err instanceof Error ? err.message : String(err)}`, true);
     return;
   }
-  // Fingers a preset does not list hold their current angles, so the ghost shows the same destination.
-  const destination = { ...poseEngine.getCurrent(), ...target };
-  if (poseEngine.startPreset(id)) viewer.setGhostTarget(destination);
-}
 
-async function loadProfile(id: string): Promise<void> {
-  const entry = PROFILES.find((p) => p.id === id);
-  if (!entry) return;
-  const token = ++loadToken;
-  // Invalidate in-flight analysis for the previous profile right away.
-  ++analysisToken;
-  ++graspToken;
-  analysis.cancel();
-  setStatus(`Loading ${entry.path}...`);
-  try {
-    const loaded = await loadProfileByPath(entry.path);
-    if (token !== loadToken) return;
-    profile = loaded;
-    poseEngine.setProfile(loaded);
-    interpolator.clear();
-    for (const f of loaded.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
-    viewer.setProfile(loaded);
-    populatePresets(loaded);
-    workspace = null;
-    interference = null;
-    refreshOverlays(); // restores an active Test Object right away; analysis overlays follow when it finishes
-    selectPreset(presetSelect.value);
-    setStatus(`${loaded.name} | ${loaded.fingers.length} fingers | clearance ${loaded.moduleClearanceMm} mm | offline preview`);
-    void runAnalysis(loaded);
-  } catch (err) {
-    if (token !== loadToken) return;
-    setStatus(`Profile load failed: ${err instanceof Error ? err.message : String(err)}`, true);
-  }
-}
+  const viewer = new HandViewer(shell.viewport); // the ONLY HandViewer / WebGL context
+  const interpolator = new VisualInterpolator({ timeConstantMs: 80 });
+  const poseEngine = new PoseEngine(profile);
+  const session = new HardwareSession();
+  const streamer = new PoseStreamer(session, poseEngine);
+  let destination: PoseTargets = poseEngine.getCurrent();
+  const customs = new Map<string, Map<string, PoseTargets>>();
+  let viewerMode: 'twin' | 'layout' = 'twin';
 
-profileSelect.addEventListener('change', () => void loadProfile(profileSelect.value));
-presetSelect.addEventListener('change', () => selectPreset(presetSelect.value));
-toggles.ghost.addEventListener('click', () => viewer.setGhostVisible(flip(toggles.ghost)));
-toggles.workspace.addEventListener('click', () => {
-  flip(toggles.workspace);
-  refreshOverlays();
-});
-toggles.object.addEventListener('click', () => {
-  const on = flip(toggles.object);
-  ++graspToken; // invalidates any in-flight grasp so a stale score cannot overwrite the cleared metric
-  refreshOverlays();
-  // Only start the grasp now if the workspace analysis has finished; otherwise runAnalysis() starts it
-  // (a second request would supersede and cancel the in-flight workspace analysis).
-  if (on && profile && workspace) void runGrasp(profile);
-  if (!on) setMetric('m-grasp', '-');
-});
-$<HTMLButtonElement>('reload-meshes').addEventListener('click', () => {
-  void viewer.reloadMeshes().then((n) => setStatus(`Reloaded meshes: ${n} STL replaced primitives`));
-});
+  const fingers = (): Array<{ nodeId: number; label: string }> =>
+    profile.fingers.map((f) => ({ nodeId: f.nodeId, label: f.label }));
+  const customMap = (): Map<string, PoseTargets> => {
+    let m = customs.get(profile.id);
+    if (!m) customs.set(profile.id, (m = new Map()));
+    return m;
+  };
 
-new ResizeObserver(() => viewer.resize()).observe($<HTMLElement>('viewport'));
+  /** Pose-changing controls: offline preview needs no hardware; connected needs live (ARMED, local, no E-STOP latch). */
+  const canDrivePose = (): boolean =>
+    session.authority === 'local' && !session.estopped && (session.connected ? session.isLive() : true);
 
-// Render loop: telemetry-like samples are produced at SAMPLE_INTERVAL_MS with the *measured* dt, then the
-// interpolator smooths them every animation frame (~60 FPS). Raw samples never feed back anywhere.
-let lastFrameMs = performance.now();
-let sinceSampleMs = 0;
-function frame(nowMs: number): void {
-  const dt = Math.min(100, Math.max(0, nowMs - lastFrameMs));
-  lastFrameMs = nowMs;
-  sinceSampleMs += dt;
-  if (profile && sinceSampleMs >= SAMPLE_INTERVAL_MS) {
-    const pose = poseEngine.step(sinceSampleMs);
-    sinceSampleMs = 0;
+  const telemetry = (): Map<number, TelemetryAngles> => {
+    const out = new Map<number, TelemetryAngles>();
+    const now = performance.now();
     for (const f of profile.fingers) {
-      const t = pose[f.nodeId];
-      if (t) interpolator.pushSample(f.nodeId, t, nowMs);
+      const n = session.store.get(f.nodeId);
+      if (n) out.set(f.nodeId, { online: n.online, fresh: isTelemFresh(n.lastTelemMs, now), sg90: n.sg90, mcp: n.mcp, pip: n.pip });
+    }
+    return out;
+  };
+
+  const refreshGhost = (): void => {
+    if (viewerMode === 'twin') viewer.setGhostTarget(destination);
+  };
+
+  // ---- Tab 1: Control & Twin ----------------------------------------------------------------------
+  const controlPanel = shell.panels.control;
+  const poseHost = el('div', 'section');
+  const tableHost = el('div', 'section');
+  controlPanel.append(poseHost, tableHost);
+
+  const resetPlayback = (): void => {
+    streamer.clear();
+  };
+
+  const table = new ControlTable(tableHost, {
+    session,
+    getDestination: (id) => destination[id],
+    setTarget: (id, target: PoseTarget) => {
+      if (!canDrivePose()) return say('Motion controls are disabled (observe-only, DISARMED or E-STOP)', true);
+      destination = { ...destination, [id]: target };
+      streamer.markTargeted([id]);
+      poseEngine.startTarget({ [id]: target });
+      refreshGhost();
+    },
+  });
+
+  const applyTargets = (t: PoseTargets): boolean => {
+    if (!canDrivePose()) return false;
+    destination = { ...destination, ...cloneTargets(t) };
+    streamer.markTargeted(Object.keys(t).map(Number));
+    if (!poseEngine.startTarget(t)) return false;
+    refreshGhost();
+    table.syncTargets();
+    return true;
+  };
+
+  async function selectProfile(id: string): Promise<boolean> {
+    const entry = PROFILES.find((p) => p.id === id);
+    if (!entry) return false;
+    if (session.connected) {
+      say('Disconnect before switching profile', true);
+      return false;
+    }
+    try {
+      const loaded = await loadProfileByPath(entry.path);
+      profile = loaded;
+      poseEngine.setProfile(loaded);
+      destination = poseEngine.getCurrent();
+      interpolator.clear();
+      for (const f of loaded.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
+      streamer.clear();
+      session.configure(session.transportKind, loaded.fingers.map((f) => f.nodeId));
+      if (viewerMode === 'twin') viewer.setProfile(loaded);
+      table.setProfile(loaded);
+      poseEditor.refreshLists();
+      estopBar.refresh();
+      say(`${loaded.name} | ${loaded.fingers.length} fingers | clearance ${loaded.moduleClearanceMm} mm`);
+      return true;
+    } catch (err) {
+      say(`Profile load failed: ${err instanceof Error ? err.message : String(err)}`, true);
+      return false;
     }
   }
-  interpolator.step(dt);
-  viewer.applyPose(interpolator.getAll());
-  viewer.renderFrame(nowMs);
+
+  const poseEditor = new PoseEditor(poseHost, {
+    profiles: PROFILES,
+    getProfileId: () => profile.id,
+    selectProfile,
+    reloadMeshes: () => viewer.reloadMeshes(),
+    listPresets: () => poseEngine.listPresets(),
+    applyPreset: (id) => {
+      const t = poseEngine.getPreset(id);
+      return t ? applyTargets(t) : false;
+    },
+    applyTargets,
+    getMaxDegPerSec: () => poseEngine.getMaxDegPerSec(),
+    setMaxDegPerSec: (v) => poseEngine.setMaxDegPerSec(v),
+    setGhostVisible: (v) => viewer.setGhostVisible(v),
+    getCurrentTargets: () => cloneTargets(destination),
+    setCustom: (n, t) => {
+      poseEngine.setCustom(n, t);
+      customMap().set(n, cloneTargets(t));
+    },
+    getCustom: (n) => poseEngine.getCustom(n),
+    listCustom: () => poseEngine.listCustom(),
+    exportPoseJson: (n, t) => poseEngine.exportPoseJson(n, t),
+    importPoseJson: (text) => poseEngine.importPoseJson(text),
+    say,
+    isConnected: () => session.connected,
+  });
+
+  // ---- persistent top bar ---------------------------------------------------------------------------
+  const estopBar = new EstopBar(shell.topbar, {
+    session,
+    getFingers: fingers,
+    onLocalEstop: () => {
+      poseEngine.emergencyStop(); // halts LOCAL playback immediately; hardware STOP follows in the same tick
+      resetPlayback();
+      table.resetRawInputs();
+    },
+  });
+
+  // ---- Tab 2: Layout Lab (no session / arbiter / transport is passed in) ----------------------------
+  const live = new GraspWorkerClient();
+  const compare = new GraspWorkerClient();
+  const labHost = el('div', 'section');
+  shell.panels.layout.appendChild(labHost);
+  const lab = new LayoutLab(labHost, {
+    viewer,
+    baseProfiles: PROFILES,
+    initialBase: profile,
+    loadBase: (id) => {
+      const e = PROFILES.find((p) => p.id === id);
+      if (!e) return Promise.reject(new Error(`unknown profile '${id}'`));
+      return loadProfileByPath(e.path);
+    },
+    live,
+    compare,
+    say,
+  });
+
+  // ---- Tabs 3 / 4: clean Stage 4 placeholders --------------------------------------------------------
+  new Calibration().render(shell.panels.calibration);
+  const graphHost = el('div', 'section');
+  shell.panels.graph.appendChild(graphHost);
+  new RealtimeGraph().render(graphHost);
+  new RawCLI().render(graphHost);
+
+  // ---- single viewer: scene mode switch --------------------------------------------------------------
+  const enterMode = (mode: 'twin' | 'layout'): void => {
+    viewerMode = mode;
+    lab.setActive(mode === 'layout');
+    if (mode === 'twin') {
+      viewer.setProfile(profile); // clears the lab overlays and ghost
+      viewer.setGhostTarget(destination);
+    }
+  };
+  shell.onTab((t) => {
+    const mode = t === 'layout' ? 'layout' : 'twin';
+    if (mode !== viewerMode) enterMode(mode);
+  });
+
+  // ---- session events ---------------------------------------------------------------------------------
+  session.subscribe((e) => {
+    if (e.type === 'message') say(e.text, e.error);
+    if (e.type === 'disarmed' || e.type === 'estop') {
+      resetPlayback(); // pose streaming cleared on E-STOP / DISARMED / observe_only / disconnect
+      table.resetRawInputs();
+    }
+    if (e.type === 'estopCleared') {
+      poseEngine.clearEmergencyStop();
+      // Arming never moves the hand: copy live telemetry into the engine before anything can be streamed.
+      if (session.arm === 'ARMED') {
+        streamer.seedFromTelemetry(telemetry());
+        destination = poseEngine.getCurrent();
+        table.syncTargets();
+      }
+    }
+    estopBar.refresh();
+    table.update(performance.now());
+    poseEditor.refreshLists();
+  });
+
+  const cfgErr = session.configure('mock', profile.fingers.map((f) => f.nodeId));
+  if (cfgErr) say(cfgErr, true);
+  table.setProfile(profile);
+  viewer.setProfile(profile);
+  for (const f of profile.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
+  viewer.setGhostTarget(destination);
+  new ResizeObserver(() => viewer.resize()).observe(shell.viewport);
+  say(`${profile.name} | ${profile.fingers.length} fingers | offline preview`);
+
+  // ---- render loop: one rAF for the single viewer ---------------------------------------------------
+  let lastFrameMs = performance.now();
+  let sinceSampleMs = 0;
+  let sinceUiMs = 0;
+  const statusMap = new Map<number, LinkStatusInput | null>();
+
+  function frame(nowMs: number): void {
+    const dt = Math.min(100, Math.max(0, nowMs - lastFrameMs));
+    lastFrameMs = nowMs;
+    sinceSampleMs += dt;
+    sinceUiMs += dt;
+    if (viewerMode === 'layout') {
+      lab.frame();
+      const preview = new Map<number, JointAngles>();
+      for (const [k, t] of Object.entries(lab.getPreviewPose())) preview.set(Number(k), t);
+      viewer.setStatuses(null);
+      viewer.applyPose(preview); // local FK only: the draft preview never reaches hardware
+    } else {
+      if (sinceSampleMs >= SAMPLE_INTERVAL_MS) {
+        const pose = streamer.step(sinceSampleMs); // streams to pos() only while live (connected + local + ARMED)
+        sinceSampleMs = 0;
+        statusMap.clear();
+        for (const f of profile.fingers) {
+          const n = session.connected ? session.store.get(f.nodeId) : undefined;
+          if (n && n.online) {
+            interpolator.pushSample(f.nodeId, { sg90: n.sg90, mcp: n.mcp, pip: n.pip }, nowMs); // live telemetry
+            statusMap.set(f.nodeId, { flags: n.flags, mode: n.mode, pwma: n.pwma, pwmb: n.pwmb });
+          } else {
+            const t = pose[f.nodeId]; // offline preview (or an offline node): local PoseEngine
+            if (t) interpolator.pushSample(f.nodeId, t, nowMs);
+            statusMap.set(f.nodeId, null);
+          }
+        }
+        viewer.setStatuses(statusMap);
+      }
+      interpolator.step(dt);
+      viewer.applyPose(interpolator.getAll());
+    }
+    if (sinceUiMs >= UI_INTERVAL_MS) {
+      sinceUiMs = 0;
+      table.update(nowMs);
+      estopBar.refresh();
+    }
+    viewer.renderFrame(nowMs);
+    requestAnimationFrame(frame);
+  }
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
 
-void loadProfile(PROFILES[0].id);
-
+void main();

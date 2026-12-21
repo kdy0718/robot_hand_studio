@@ -46,6 +46,16 @@ src/
     PoseEditor.ts
     RawCLI.ts
     EstopBar.ts
+    AppShell.ts
+    LayoutLab.ts
+    dom.ts
+    hardwareSession.ts
+    layoutAnalysis.ts
+    layoutLabController.ts
+    poseStreamer.ts
+    safeAction.ts
+    transportRegistry.ts
+    uiGating.ts
 tests/
   helpers.ts
   parser.test.ts
@@ -57,3 +67,4 @@ tests/
   interpolatorAndPose.test.ts
   graspAnalyzer.test.ts
   viewer.test.ts
+  stage3Ui.test.ts

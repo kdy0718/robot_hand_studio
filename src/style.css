@@ -145,3 +145,269 @@ button[aria-pressed='true'] {
 .statusline.error {
   color: var(--crimson);
 }
+
+/* ---- Stage 3 shell: tab bar, workspace (single viewport + side panels), cards, pills. Same palette, no gradients/shadows. ---- */
+
+.topbar .estop {
+  height: 34px;
+  padding: 0 18px;
+  background: var(--crimson);
+  border-color: #e05a5a;
+  color: #ffffff;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.topbar .estop:hover {
+  background: #d94a4a;
+}
+
+.topbar .estop:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.topbar .badge.armed {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.topbar .badge.observe {
+  border-color: var(--amber);
+  background: var(--bg);
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.topbar .stopnote {
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.topbar .stopnote.error {
+  color: var(--crimson);
+}
+
+.tabbar {
+  display: flex;
+  gap: 0;
+  padding: 0 12px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.tabbar .tab {
+  height: 30px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+}
+
+.tabbar .tab.active {
+  border-bottom-color: var(--amber);
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+
+.workspace {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workspace .viewport {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.side {
+  flex: 0 0 440px;
+  max-width: 48vw;
+  overflow-y: auto;
+  border-left: 1px solid var(--border);
+  background: var(--surface-1);
+}
+
+.panel {
+  padding: 8px 10px;
+}
+
+.panel[hidden] {
+  display: none;
+}
+
+.section {
+  margin-bottom: 14px;
+}
+
+h2,
+h3 {
+  margin: 4px 0 6px;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+h2 {
+  font-size: 14px;
+}
+
+h3 {
+  font-size: 12px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.hint {
+  color: var(--text-dim);
+  font-size: 12px;
+  margin: 4px 0;
+}
+
+.hint.error {
+  color: var(--crimson);
+}
+
+.placeholder {
+  padding: 10px;
+  border: 1px dashed var(--border);
+  background: var(--bg);
+  color: var(--text-dim);
+}
+
+button:disabled,
+select:disabled,
+input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input {
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+input[type='range'] {
+  flex: 1 1 90px;
+  min-width: 70px;
+  accent-color: var(--text-dim);
+}
+
+input.num {
+  width: 64px;
+  padding: 0 4px;
+}
+
+.cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--bg);
+}
+
+.pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0;
+}
+
+.pair-label {
+  flex: 0 0 74px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.readout {
+  margin: 4px 0;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.pill {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--surface-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pill.online {
+  border-color: var(--text-dim);
+  color: var(--text-strong);
+}
+
+.pill.offline {
+  color: #6a6a6a;
+}
+
+.pill.fault {
+  border-color: var(--crimson);
+  color: var(--crimson);
+}
+
+.nodestrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.flag {
+  padding: 0 5px;
+  border: 1px solid var(--crimson);
+  border-radius: 2px;
+  color: var(--crimson);
+  font-size: 11px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.metrics {
+  margin: 6px 0;
+  flex-wrap: wrap;
+}
+
+table.cmp {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+table.cmp th,
+table.cmp td {
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  text-align: right;
+}
+
+table.cmp th:first-child,
+table.cmp td:first-child {
+  text-align: left;
+}
+
