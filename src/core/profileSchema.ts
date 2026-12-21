@@ -15,8 +15,8 @@ export type HandType = 'asymmetric_human' | 'symmetric_120' | 'custom';
 export type FingerRole = 'thumb' | 'finger';
 export type FingerLinkName = 'sg90' | 'proximal' | 'middle' | 'distal';
 
-export const HAND_TYPES: readonly HandType[] = ['asymmetric_human', 'symmetric_120', 'custom'];
-export const FINGER_LINK_NAMES: readonly FingerLinkName[] = ['sg90', 'proximal', 'middle', 'distal'];
+export const HAND_TYPES: readonly HandType[] = Object.freeze(['asymmetric_human', 'symmetric_120', 'custom'] as const);
+export const FINGER_LINK_NAMES: readonly FingerLinkName[] = Object.freeze(['sg90', 'proximal', 'middle', 'distal'] as const);
 export const DEFAULT_MODULE_CLEARANCE_MM = 30;
 export const FLEX_MIN_DEG = 0;
 export const FLEX_MAX_DEG = 115;
@@ -96,7 +96,7 @@ export const PROFILE_SCHEMA_VERSION = 1;
 export type ProfileSchemaVersion = 1;
 /** Right-handed, Z-up, millimetres. Other frames (e.g. a Unity 'lhs_y_up_m' converter) must be added explicitly. */
 export type CoordinateFrame = 'rhs_z_up_mm';
-export const COORDINATE_FRAMES: readonly CoordinateFrame[] = ['rhs_z_up_mm'];
+export const COORDINATE_FRAMES: readonly CoordinateFrame[] = Object.freeze(['rhs_z_up_mm'] as const);
 export const DEFAULT_COORDINATE_FRAME: CoordinateFrame = 'rhs_z_up_mm';
 export const MAX_WRIST_DOF = 3;
 

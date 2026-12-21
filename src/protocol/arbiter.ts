@@ -167,7 +167,16 @@ interface StopWait {
   replies: Map<NodeId, TuneResult>;
   timer: ReturnType<typeof setTimeout> | null;
   settled: boolean;
+  /** True once the STOP bytes were handed to the transport's writer; a hub reply cannot answer an unwritten STOP. */
+  wireStarted: boolean;
   resolve: (r: StopResult) => void;
+}
+
+/** A `MODE <id|ALL> PID|RAW` write that may still be queued in the transport (non-mock transports only). */
+interface PendingModeWrite {
+  target: NodeId | 'ALL';
+  abort: AbortController;
+  wireStarted: boolean;
 }
 
 interface PendingCal {
@@ -282,13 +291,18 @@ export class CommandArbiter {
   private authority: ControlAuthority = 'local';
   private readonly authorityCbs = new Set<(a: ControlAuthority) => void>();
   private readonly posFlushMs: number;
+  private readonly modeWrites = new Set<PendingModeWrite>();
+  /** Authority transitions committed but not yet delivered to subscribers (strict FIFO commit order). */
+  private readonly pendingAuthorityEvents: ControlAuthority[] = [];
+  private notifyingAuthority = false;
 
   constructor(
     private readonly transport: ITransport,
     options: ArbiterOptions = {},
   ) {
     // Validated before any transport subscription so a bad option leaves no listeners behind.
-    const flushMs = options.posFlushIntervalMs ?? TIMING.POS_FLUSH_MS;
+    // Only `undefined` selects the default: an explicit null must fail validation instead of becoming 100 ms.
+    const flushMs = options.posFlushIntervalMs === undefined ? TIMING.POS_FLUSH_MS : options.posFlushIntervalMs;
     reqIntRange('posFlushIntervalMs', flushMs, MIN_POS_FLUSH_INTERVAL_MS, MAX_POS_FLUSH_INTERVAL_MS);
     this.posFlushMs = flushMs;
     this.store = options.store;
@@ -344,12 +358,28 @@ export class CommandArbiter {
     }
     if (authority === this.authority) return;
     this.authority = authority; // committed first: re-entrant callers already see the new authority
-    if (authority === 'observe_only') this.enterObserveOnly();
-    for (const cb of [...this.authorityCbs]) {
-      try {
-        cb(authority);
-      } catch {
-        /* isolate subscriber error */
+    // Re-entrant transitions (from an arm-state or authority listener) are committed immediately but delivered by the
+    // outermost call in commit order, so subscribers never observe 'local' before the 'observe_only' that preceded it.
+    this.pendingAuthorityEvents.push(authority);
+    const outer = !this.notifyingAuthority;
+    this.notifyingAuthority = true;
+    try {
+      if (authority === 'observe_only') this.enterObserveOnly();
+      if (!outer) return;
+      while (this.pendingAuthorityEvents.length > 0) {
+        const next = this.pendingAuthorityEvents.shift() as ControlAuthority;
+        for (const cb of [...this.authorityCbs]) {
+          try {
+            cb(next);
+          } catch {
+            /* isolate subscriber error */
+          }
+        }
+      }
+    } finally {
+      if (outer) {
+        this.pendingAuthorityEvents.length = 0;
+        this.notifyingAuthority = false;
       }
     }
   }
@@ -361,11 +391,30 @@ export class CommandArbiter {
       if (this.transport.isConnected()) this.report(e);
     });
     const armChanged = this.setArm('DISARMED', false); // clears buffered POS/RAW and aborts unsent motion frames
-    this.cancelSg('OBSERVE_ONLY');
+    this.abortUnwrittenModes('ALL'); // MODE PID|RAW frames still queued in the transport must not reach the wire
+    // Purge every tune that has not been written yet BEFORE cancelling the SGZERO -> SAVE sequence: cancelling frees the
+    // slot, and nothing queued behind it may be transmitted after the authority change (pumpSlot also refuses to run).
     for (const slot of this.slots.values()) {
-      for (const p of slot.queue.splice(0)) this.finishTune(p, 'PURGED', 'host'); // never sent: safe to drop
+      for (const p of slot.queue.splice(0)) this.finishTune(p, 'PURGED', 'host');
+      if (slot.inFlight && !slot.inFlight.wireStarted && slot.inFlight !== this.sg?.current) {
+        this.finishTune(slot.inFlight, 'PURGED', 'host');
+      }
+    }
+    this.cancelSg('OBSERVE_ONLY');
+    for (const pc of [...this.cals.values()]) {
+      if (!pc.wireStarted) this.resolveCal(pc, 'PURGED'); // unwritten CAL frame: aborted, never transmitted
     }
     if (armChanged) this.notifyArm('DISARMED');
+  }
+
+  /** Aborts `MODE <id|ALL> PID|RAW` writes that are still queued in the transport (written ones cannot be recalled). */
+  private abortUnwrittenModes(target: 'ALL' | NodeId = 'ALL'): void {
+    for (const mw of [...this.modeWrites]) {
+      if (!mw.wireStarted && (target === 'ALL' || mw.target === 'ALL' || mw.target === target)) {
+        mw.abort.abort();
+        this.modeWrites.delete(mw);
+      }
+    }
   }
 
   private requireLocal(): void {
@@ -481,6 +530,8 @@ export class CommandArbiter {
     try {
       this.stopJogLocal();
       armChanged = this.setArm('DISARMED', false);
+      this.abortUnwrittenModes('ALL');
+      this.modeWrites.clear();
       const sg = this.sg;
       if (sg) this.endSg(sg, 'CANCELLED');
       this.purgeTunes('ALL', 'DISCONNECTED', false);
@@ -562,7 +613,7 @@ export class CommandArbiter {
   }
 
   private pumpSlot(id: NodeId): void {
-    if (this.resetting) return;
+    if (this.resetting || this.authority !== 'local') return; // observe_only: nothing queued may reach the wire
     const slot = this.slots.get(id);
     if (!slot || slot.inFlight || slot.draining) return;
     while (slot.queue.length > 0) {
@@ -633,7 +684,18 @@ export class CommandArbiter {
         if (idx >= 0) slot.queue.splice(idx, 1);
       }
     }
-    p.resolve({ id: p.id, cmd: p.cmd, result, confirmed: result === 'ACK' && source === 'hub', txn, source, error });
+    const outcome: TuneOutcome = {
+      id: p.id,
+      cmd: p.cmd,
+      result,
+      confirmed: result === 'ACK' && source === 'hub',
+      txn,
+      source,
+      error,
+    };
+    // Record the SGZERO -> SAVE stage result NOW (still before NodeStore subscribers run), not in a later microtask.
+    if (this.sg && this.sg.current === p) this.syncSgOnTuneFinish(this.sg, p.cmd, outcome);
+    p.resolve(outcome);
   }
 
   /**
@@ -689,9 +751,12 @@ export class CommandArbiter {
       this.staleCals = this.staleCals.filter((s) => s.id !== t.id);
       // Each STOP reply is consumed by exactly one waiter. Waiters that explicitly expect this node go first,
       // so an unsettled STOP ALL (e.g. with no known online nodes) cannot starve a targeted STOP.
+      // Only a STOP whose bytes were handed to the writer can be answered: an old reply must not confirm a queued one.
       const w =
-        this.stops.find((x) => !x.settled && x.expected.includes(t.id) && !x.replies.has(t.id)) ??
-        this.stops.find((x) => !x.settled && (x.target === 'ALL' || x.target === t.id) && !x.replies.has(t.id));
+        this.stops.find((x) => !x.settled && x.wireStarted && x.expected.includes(t.id) && !x.replies.has(t.id)) ??
+        this.stops.find(
+          (x) => !x.settled && x.wireStarted && (x.target === 'ALL' || x.target === t.id) && !x.replies.has(t.id),
+        );
       if (w) this.recordStop(w, t);
       return;
     }
@@ -725,7 +790,15 @@ export class CommandArbiter {
     const armChanged = this.setArm('DISARMED', false);
     const expected = target === 'ALL' ? this.getOnlineNodes() : [target];
     const result = new Promise<StopResult>((resolve) => {
-      const w: StopWait = { target, expected, replies: new Map(), timer: null, settled: false, resolve };
+      const w: StopWait = {
+        target,
+        expected,
+        replies: new Map(),
+        timer: null,
+        settled: false,
+        wireStarted: this.transport.kind === 'mock', // a mock hub sees the line synchronously
+        resolve,
+      };
       this.stops.push(w);
       w.timer = setTimeout(() => {
         // Replies to this STOP may still arrive later; remember them so they are not given to a newer STOP.
@@ -738,7 +811,11 @@ export class CommandArbiter {
       const sGen = this.stateGen;
       this.stopWritesInFlight++;
       this.transport
-        .sendLine(target === 'ALL' ? 'STOP' : `STOP ${target}`)
+        .sendLine(target === 'ALL' ? 'STOP' : `STOP ${target}`, {
+          onWriteStart: () => {
+            w.wireStarted = true;
+          },
+        })
         .then(() => {
           if (this.stateGen === sGen) this.stopWriteFaulted = false;
         })
@@ -792,6 +869,7 @@ export class CommandArbiter {
   // Validation failures throw ArbiterError synchronously; hub/transport outcomes resolve the Promise.
 
   pid(id: NodeId, axis: CalAxis, kp: number, ki: number, kd: number): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     for (const [n, v] of [['kp', kp], ['ki', ki], ['kd', kd]] as const) {
       reqFinite(n, v);
@@ -801,6 +879,7 @@ export class CommandArbiter {
   }
 
   pwm(id: NodeId, axis: CalAxis, min: number, max: number): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     reqFinite('min', min);
     reqFinite('max', max);
@@ -813,6 +892,7 @@ export class CommandArbiter {
   }
 
   lim(id: NodeId, axis: CalAxis, minDeg: number, maxDeg: number): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     reqFinite('minDeg', minDeg);
     reqFinite('maxDeg', maxDeg);
@@ -829,6 +909,7 @@ export class CommandArbiter {
   }
 
   stall(id: NodeId, axis: CalAxis, pwm: number, ms: number): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     reqIntRange('pwm', pwm, 0, 1000);
     reqIntRange('ms', ms, 20, 5000);
@@ -836,6 +917,7 @@ export class CommandArbiter {
   }
 
   dir(id: NodeId, axis: CalAxis, motorSign: 1 | -1, sensorSign: 1 | -1): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     if ((motorSign !== 1 && motorSign !== -1) || (sensorSign !== 1 && sensorSign !== -1)) {
       throw new ArbiterError('INVALID_ARGUMENT', 'signs must be +1 or -1');
@@ -844,11 +926,13 @@ export class CommandArbiter {
   }
 
   clrstall(id: NodeId, axis: CalAxis): Promise<TuneOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     return this.submitTune(id, 'CLRSTALL', `CLRSTALL ${id} ${axis}`);
   }
 
   save(id: NodeId): Promise<TuneOutcome> {
+    this.requireLocal();
     return this.submitTune(id, 'SAVE', `SAVE ${id}`);
   }
 
@@ -856,14 +940,30 @@ export class CommandArbiter {
 
   /** IDLE is always allowed; PID and RAW require armMotion(). */
   setMode(target: NodeId | 'ALL', mode: 'IDLE' | 'RAW' | 'PID'): Promise<void> {
-    if (target !== 'ALL') reqNodeId(target);
     if (mode !== 'IDLE' && mode !== 'RAW' && mode !== 'PID') {
       throw new ArbiterError('INVALID_ARGUMENT', 'mode must be IDLE, RAW or PID');
     }
     if (mode !== 'IDLE') this.requireLocal(); // IDLE only stops motion and stays allowed in observe_only
+    if (target !== 'ALL') reqNodeId(target);
     this.requireConnected();
-    if (mode !== 'IDLE') this.requireArmed();
-    else {
+    if (mode !== 'IDLE') {
+      this.requireArmed();
+      // A mock hub sees the line synchronously. Otherwise the write may sit in the transport queue, so it is tracked
+      // and can be aborted before it reaches the wire (e.g. when switching to observe_only).
+      if (this.transport.kind === 'mock') return this.transport.sendLine(`MODE ${target} ${mode}`);
+      const mw: PendingModeWrite = { target, abort: new AbortController(), wireStarted: false };
+      this.modeWrites.add(mw);
+      return this.transport
+        .sendLine(`MODE ${target} ${mode}`, {
+          signal: mw.abort.signal,
+          onWriteStart: () => {
+            mw.wireStarted = true;
+          },
+        })
+        .finally(() => {
+          this.modeWrites.delete(mw);
+        });
+    } else {
       // Only stop a jog that belongs to the node being idled; another node's jog must keep running.
       // A retarget suspended on its release write (jog === null, jogPendingId set) must be cancelled too.
       if (target === 'ALL' || this.jog?.id === target || this.jogPendingId === target) this.stopJogLocal();
@@ -871,6 +971,7 @@ export class CommandArbiter {
         if (target === 'ALL' || k.endsWith(`:${target}`)) this.p2.delete(k);
       }
       this.abortMotion(target); // drop this node's unsent POS/RAW frames from the transport queue
+      this.abortUnwrittenModes(target); // ...and this node's unsent MODE PID|RAW frames
     }
     return this.transport.sendLine(`MODE ${target} ${mode}`);
   }
@@ -1047,6 +1148,7 @@ export class CommandArbiter {
 
   /** Resolves on @CAL cmd=ENTER: ok only for CAL_OK (ERR_BAD_STATE when latched, TIMEOUT if silent). */
   calEnter(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     return this.submitCal(id, 'ENTER', `CAL ENTER ${id} ${axis}`, TIMING.CAL_TIMEOUT_MS, axis);
   }
@@ -1069,6 +1171,7 @@ export class CommandArbiter {
   }
 
   calCap(id: NodeId, axis: CalAxis, angleDeg: 0 | 45 | 90 | 115): Promise<CalOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     if (![0, 45, 90, 115].includes(angleDeg)) {
       throw new ArbiterError('INVALID_ARGUMENT', 'CAP angle must be 0, 45, 90 or 115');
@@ -1079,6 +1182,7 @@ export class CommandArbiter {
 
   /** CAL SAVE writes NVS, so it gets the longer 2500 ms window. */
   calSave(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     return this.submitCal(id, 'SAVE', `CAL SAVE ${id} ${axis}`, TIMING.CAL_SAVE_TIMEOUT_MS, axis);
   }
@@ -1090,8 +1194,14 @@ export class CommandArbiter {
   }
 
   /** Starts (or retargets) a jog; re-sends every 70 ms until stopJog(). pwm 0 is treated as a release. */
-  async startJog(id: NodeId, axis: CalAxis, pwm: number): Promise<void> {
+  startJog(id: NodeId, axis: CalAxis, pwm: number): Promise<void> {
+    // Synchronous guard: a blocked call throws ArbiterError('OBSERVE_ONLY') like every other gated method. In 'local'
+    // mode all other failures still surface as a rejected promise.
     this.requireLocal();
+    return this.runStartJog(id, axis, pwm);
+  }
+
+  private async runStartJog(id: NodeId, axis: CalAxis, pwm: number): Promise<void> {
     reqNodeId(id);
     reqAxis(axis);
     reqIntRange('pwm', pwm, -450, 450);
@@ -1249,23 +1359,43 @@ export class CommandArbiter {
     void outcome.then((o) => this.onSgStage(sg, cmd, o));
   }
 
-  private onSgStage(sg: SgState, cmd: TuneCmd, o: TuneOutcome): void {
-    if (this.sg !== sg || sg.stage !== cmd) return; // cancelled or superseded
+  /**
+   * Records a stage result synchronously when its tune finishes, i.e. before NodeStore subscribers see the same line.
+   * A subscriber that cancels the sequence (E-STOP, authority switch) therefore observes `acked` / the final outcome
+   * already applied. Only the Stage-2 SAVE dispatch is left to onSgStage, so such a subscriber can still cancel first.
+   */
+  private syncSgOnTuneFinish(sg: SgState, cmd: TuneCmd, o: TuneOutcome): void {
+    if (this.sg !== sg || sg.stage !== cmd) return;
     if (o.result === 'PURGED' || o.result === 'DISCONNECTED') return;
-    if (o.result === 'WRITE_ERROR') return this.endSg(sg, 'WRITE_ERROR', o.error);
+    if (o.result === 'WRITE_ERROR') {
+      this.endSg(sg, 'WRITE_ERROR', o.error);
+      return;
+    }
     if (cmd === 'SGZERO') {
-      if (o.result === 'ACK') {
+      if (o.confirmed) {
         if (sg.timer !== null) clearTimeout(sg.timer);
+        sg.timer = null;
         sg.acked = true;
-        sg.stage = 'SAVE';
         sg.current = null;
-        return this.runSgStage(sg);
+        return; // the SAVE stage is started by onSgStage
       }
       // REJECTED / TIMEOUT: no SAVE is ever sent.
-      return this.endSg(sg, o.result === 'REJECTED' ? 'SGZERO_REJECTED' : 'SGZERO_TIMEOUT');
+      this.endSg(sg, o.result === 'REJECTED' ? 'SGZERO_REJECTED' : 'SGZERO_TIMEOUT');
+      return;
     }
-    if (o.result === 'ACK') return this.endSg(sg, 'SAVED');
+    if (o.confirmed) {
+      this.endSg(sg, 'SAVED');
+      return;
+    }
     this.endSg(sg, o.result === 'REJECTED' ? 'SAVE_REJECTED' : 'SAVE_TIMEOUT');
+  }
+
+  private onSgStage(sg: SgState, cmd: TuneCmd, o: TuneOutcome): void {
+    if (this.sg !== sg || sg.stage !== cmd) return; // cancelled, already settled or superseded
+    if (cmd === 'SGZERO' && o.confirmed) {
+      sg.stage = 'SAVE';
+      this.runSgStage(sg);
+    }
   }
 
   private endSg(sg: SgState, outcome: SgOutcome, reason?: string): void {

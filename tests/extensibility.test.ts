@@ -4,9 +4,24 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AuxSensorStore, type AuxSensorInput } from '../src/core/auxSensorStore';
-import { cloneProfile, parseHandProfile, ProfileValidationError } from '../src/core/profileSchema';
-import { ArbiterError, CommandArbiter, type ArbiterOptions, type SgResult } from '../src/protocol/arbiter';
+import { AUX_SENSOR_SOURCES, AuxSensorStore, type AuxSensorInput } from '../src/core/auxSensorStore';
+import { NodeStore } from '../src/core/nodeStore';
+import {
+  cloneProfile,
+  COORDINATE_FRAMES,
+  FINGER_LINK_NAMES,
+  HAND_TYPES,
+  parseHandProfile,
+  ProfileValidationError,
+} from '../src/core/profileSchema';
+import {
+  ArbiterError,
+  CommandArbiter,
+  type ArbiterOptions,
+  type CalOutcome,
+  type SgResult,
+  type StopResult,
+} from '../src/protocol/arbiter';
 import { MockHandTransport } from '../src/transport/mockHand';
 import {
   DEFAULT_TRANSPORT_CAPABILITIES,
@@ -67,16 +82,14 @@ class WsStub implements ITransport {
   }
 }
 
-/** Link that can drop without notifying (isConnected() false, writes reject) or fail writes while connected. */
+/** Link that can drop without notifying: isConnected() turns false and every write rejects. */
 class DropStub extends WsStub {
   dropped = false;
-  failWrites = false;
   override isConnected(): boolean {
     return !this.dropped && super.isConnected();
   }
   override async sendLine(line: string, options?: SendOptions): Promise<void> {
     if (this.dropped) throw new Error('Transport is not connected');
-    if (this.failWrites) throw new Error('write boom');
     return super.sendLine(line, options);
   }
 }
@@ -121,7 +134,8 @@ describe('transport extensibility', () => {
   it('accepts the baud rate boundaries and rejects everything else with RangeError', () => {
     expect(new WebSerialTransport({ baudRate: MIN_BAUD_RATE }).baudRate).toBe(9600);
     expect(new WebSerialTransport({ baudRate: MAX_BAUD_RATE }).baudRate).toBe(2000000);
-    for (const bad of [0, -9600, 9599, 2000001, 115200.5, Number.NaN, Infinity, -Infinity, '115200' as unknown as number]) {
+    const invalid = [0, -9600, 9599, 2000001, 115200.5, Number.NaN, Infinity, -Infinity, '115200', null];
+    for (const bad of invalid as unknown as number[]) {
       expect(() => new WebSerialTransport({ baudRate: bad }), String(bad)).toThrow(RangeError);
     }
   });
@@ -151,6 +165,17 @@ function errCode(e: unknown): string {
 }
 
 /** Runs `fn`; returns the ArbiterError code if it throws synchronously or returns a promise that rejects. */
+/** Catches ONLY a synchronous throw. A call that returns (even a rejecting promise) yields 'RETURNED'. */
+function syncCodeOf(fn: () => unknown): string {
+  try {
+    const r = fn();
+    if (r instanceof Promise) r.then(undefined, () => undefined); // keep a rejecting promise from going unhandled
+    return 'RETURNED';
+  } catch (e) {
+    return errCode(e);
+  }
+}
+
 async function codeOf(fn: () => unknown): Promise<string | undefined> {
   let code: string | undefined;
   try {
@@ -218,7 +243,7 @@ describe('arbiter posFlushIntervalMs', () => {
   });
 
   it('rejects invalid intervals with INVALID_ARGUMENT and leaves no transport subscription behind', () => {
-    for (const bad of [0, 9, 1001, -20, 20.5, Number.NaN, Infinity, '20' as unknown as number]) {
+    for (const bad of [0, 9, 1001, -20, 20.5, Number.NaN, Infinity, '20', null] as unknown as number[]) {
       const t = new MockHandTransport({ autoStep: false });
       const lineSub = vi.spyOn(t, 'onLine');
       let code: string | undefined;
@@ -282,7 +307,26 @@ describe("arbiter control authority: 'observe_only' blocking", () => {
       ['sendRaw MODE', () => r.arb.sendRaw('MODE 1 PID')],
       ['sendRaw unknown', () => r.arb.sendRaw('FOO')],
     ];
-    for (const [name, fn] of attempts) expect(await codeOf(fn), name).toBe('OBSERVE_ONLY');
+    // Every gated method throws synchronously (startJog included), not through a rejected promise.
+    for (const [name, fn] of attempts) expect(syncCodeOf(fn), name).toBe('OBSERVE_ONLY');
+    // Authority wins over argument validation: malformed arguments still report OBSERVE_ONLY while observing.
+    const malformed: Array<[string, () => unknown]> = [
+      ['pid', () => r.arb.pid(99 as never, 'Z' as never, -1, 0, 0)],
+      ['pwm', () => r.arb.pwm(99 as never, 'Z' as never, -1, 0)],
+      ['lim', () => r.arb.lim(99 as never, 'Z' as never, 50, 10)],
+      ['stall', () => r.arb.stall(99 as never, 'Z' as never, -1, 0)],
+      ['dir', () => r.arb.dir(99 as never, 'Z' as never, 0 as never, 0 as never)],
+      ['clrstall', () => r.arb.clrstall(99 as never, 'Z' as never)],
+      ['save', () => r.arb.save(99 as never)],
+      ['calEnter', () => r.arb.calEnter(99 as never, 'Z' as never)],
+      ['calCap', () => r.arb.calCap(99 as never, 'Z' as never, 7 as never)],
+      ['calSave', () => r.arb.calSave(99 as never, 'Z' as never)],
+      ['startJog', () => r.arb.startJog(99 as never, 'Z' as never, 9999)],
+      ['setMode PID', () => r.arb.setMode(99 as never, 'PID')],
+      ['setMode RAW', () => r.arb.setMode(99 as never, 'RAW')],
+    ];
+    for (const [name, fn] of malformed) expect(syncCodeOf(fn), `malformed ${name}`).toBe('OBSERVE_ONLY');
+    expect(syncCodeOf(() => r.arb.setMode(1, 'BOGUS' as never))).toBe('INVALID_ARGUMENT'); // enum check stays first
     expect(r.arb.getArmState()).toBe('DISARMED');
     expect(r.mock.hostLines).toHaveLength(before);
     await r.advance(300);
@@ -382,7 +426,7 @@ describe("arbiter control authority: switching to 'observe_only'", () => {
     }
   });
 
-  it('settles a pending sgzeroAndSave as CANCELLED/OBSERVE_ONLY and never sends SAVE', async () => {
+  it('settles a pending sgzeroAndSave during SAVE as CANCELLED/OBSERVE_ONLY with ramOnly: true', async () => {
     const t = new WsStub();
     const arb = new CommandArbiter(t);
     await arb.connect();
@@ -524,6 +568,232 @@ describe("arbiter control authority: P0 E-STOP and return to 'local'", () => {
   });
 });
 
+// ---- remediation regressions (arbiter) -------------------------------------------------------------------
+
+/**
+ * A 'websocket' transport under backpressure: every write is held (never started) until release() is called.
+ * Aborting a held write's signal rejects it without ever starting it, like the real serial writer queue.
+ */
+class QueuedWs extends WsStub {
+  private held: Array<{ line: string; options?: SendOptions; resolve: () => void; reject: (e: Error) => void }> = [];
+  override async sendLine(line: string, options?: SendOptions): Promise<void> {
+    if (options?.signal?.aborted) throw new Error('Write aborted');
+    return new Promise<void>((resolve, reject) => {
+      const item = { line, options, resolve, reject };
+      this.held.push(item);
+      options?.signal?.addEventListener(
+        'abort',
+        () => {
+          const i = this.held.indexOf(item);
+          if (i >= 0) {
+            this.held.splice(i, 1);
+            reject(new Error('Write aborted'));
+          }
+        },
+        { once: true },
+      );
+    });
+  }
+  heldLines(): string[] {
+    return this.held.map((h) => h.line);
+  }
+  /** Starts every held write in FIFO order: onWriteStart fires and the line reaches `sent`. */
+  release(): void {
+    for (const h of this.held.splice(0)) {
+      h.options?.onWriteStart?.();
+      this.sent.push(h.line);
+      h.resolve();
+    }
+  }
+}
+
+async function queuedRig(opts: ArbiterOptions = {}) {
+  const t = new QueuedWs();
+  const arb = new CommandArbiter(t, opts);
+  await arb.connect();
+  t.release(); // the TELEM ALL sent on connect
+  return { t, arb };
+}
+
+const flush = async (): Promise<void> => {
+  await vi.advanceTimersByTimeAsync(0);
+};
+
+describe('observe_only handoff under transport backpressure', () => {
+  it('cancelling an unwritten SGZERO purges the tune queued behind it and nothing ever reaches the wire', async () => {
+    const { t, arb } = await queuedRig();
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    const pid = track(arb.pid(1, 'A', 1, 2, 3)); // queued behind the unwritten SGZERO
+    await flush();
+    expect(t.heldLines()).toEqual(['SGZERO 1 5']);
+    arb.setControlAuthority('observe_only');
+    await flush();
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', reason: 'OBSERVE_ONLY', persisted: false, ramOnly: false });
+    expect(pid.value).toMatchObject({ result: 'PURGED', source: 'host', confirmed: false });
+    expect(t.heldLines()).toEqual([]);
+    t.release(); // the transport drains
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.sent.filter((l) => /^(SGZERO|SAVE|PID)/.test(l))).toEqual([]);
+  });
+
+  it('aborts unwritten in-flight tunes, CAL frames and MODE PID writes but leaves a started tune alone', async () => {
+    const { t, arb } = await queuedRig();
+    const started = track(arb.pid(2, 'A', 4, 5, 6));
+    await flush();
+    t.release(); // PID 2 is now on the wire
+    expect(t.sent).toContain('PID 2 A 4 5 6');
+    arb.armMotion();
+    const unwrittenTune = track(arb.pid(1, 'A', 1, 2, 3)); // in flight but still held by the transport
+    const unwrittenCal = track<CalOutcome>(arb.calNudge(1, 'A', 100, 50));
+    const modeResult = arb.setMode(1, 'PID').then(
+      () => 'written',
+      (e: Error) => e.message,
+    );
+    await flush();
+    expect(t.heldLines()).toEqual(['PID 1 A 1 2 3', 'CAL NUDGE 1 A 100 50', 'MODE 1 PID']);
+    arb.setControlAuthority('observe_only');
+    await flush();
+    expect(unwrittenTune.value).toMatchObject({ result: 'PURGED', source: 'host', confirmed: false });
+    expect(unwrittenCal.value).toMatchObject({ ok: false, status: 'PURGED' });
+    expect(await modeResult).toBe('Write aborted');
+    expect(t.heldLines()).toEqual([]);
+    t.release();
+    expect(t.sent.filter((l) => /^(PID 1|CAL|MODE)/.test(l))).toEqual([]);
+    expect(started.done).toBe(false); // already written: its outcome still belongs to the hub
+    t.emit(TUNE_ACK(2, 'PID', 3));
+    await flush();
+    expect(started.value).toMatchObject({ result: 'ACK', confirmed: true });
+  });
+
+  it('a tune queued behind a started one is purged, and the late reply does not pump anything', async () => {
+    const { t, arb } = await queuedRig();
+    const first = track(arb.pid(1, 'A', 1, 2, 3));
+    await flush();
+    t.release(); // first is on the wire
+    const second = track(arb.lim(1, 'A', 5, 100)); // queued behind it
+    arb.setControlAuthority('observe_only');
+    await flush();
+    expect(second.value).toMatchObject({ result: 'PURGED' });
+    t.emit(TUNE_ACK(1, 'PID', 3));
+    await flush();
+    expect(first.value).toMatchObject({ result: 'ACK', confirmed: true });
+    expect(t.heldLines()).toEqual([]);
+    expect(t.sent.filter((l) => l.startsWith('LIM'))).toEqual([]);
+  });
+});
+
+describe('emergencyStop confirmation requires the STOP write to have started', () => {
+  it('ignores a STOP reply that arrives before the STOP bytes are written, accepts it afterwards', async () => {
+    const { t, arb } = await queuedRig();
+    const stop = track<StopResult>(arb.emergencyStop(1));
+    await flush();
+    expect(t.heldLines()).toEqual(['STOP 1']);
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK'); // a stale reply of an earlier, unrelated STOP
+    await flush();
+    expect(stop.done).toBe(false);
+    t.release(); // onWriteStart fires
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
+    await flush();
+    expect(stop.value).toMatchObject({ target: 1, confirmed: true, outcome: 'ACK' });
+  });
+
+  it("works in 'observe_only' too, and a mock transport still confirms immediately", async () => {
+    const { t, arb } = await queuedRig();
+    arb.setControlAuthority('observe_only');
+    const stop = track<StopResult>(arb.emergencyStop(2));
+    await flush();
+    expect(t.heldLines()).toEqual(['STOP 2']);
+    t.release();
+    t.emit('@TUNE id=2 cmd=STOP txn=5 result=ACK');
+    await flush();
+    expect(stop.value).toMatchObject({ confirmed: true });
+    const r = await rig();
+    const mockStop = track<StopResult>(r.arb.emergencyStop());
+    await r.advance(100);
+    expect(mockStop.value).toMatchObject({ confirmed: true, outcome: 'ACK' });
+  });
+});
+
+describe('synchronous NodeStore subscribers that switch authority on a tune reply', () => {
+  async function storeRig(switchOn: 'SGZERO' | 'SAVE') {
+    const t = new WsStub();
+    const store = new NodeStore(() => Date.now());
+    const arb = new CommandArbiter(t, { store });
+    await arb.connect();
+    store.subscribe((n) => {
+      if (n.lastTune?.cmd === switchOn && n.lastTune.result === 'ACK') arb.setControlAuthority('observe_only');
+    });
+    return { t, arb };
+  }
+
+  it('SGZERO ACK: the sequence settles CANCELLED/OBSERVE_ONLY with ramOnly true and SAVE is never sent', async () => {
+    const { t, arb } = await storeRig('SGZERO');
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    await flush();
+    t.emit('@TUNE id=1 cmd=SGZERO txn=7 result=ACK');
+    expect(arb.getControlAuthority()).toBe('observe_only');
+    await flush();
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', reason: 'OBSERVE_ONLY', persisted: false, ramOnly: true });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.sent.filter((l) => l.startsWith('SAVE'))).toEqual([]);
+  });
+
+  it('SAVE ACK: the sequence is already SAVED/persisted when the subscriber runs', async () => {
+    const { t, arb } = await storeRig('SAVE');
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    await flush();
+    t.emit('@TUNE id=1 cmd=SGZERO txn=7 result=ACK');
+    await flush();
+    expect(t.sent).toContain('SAVE 1');
+    t.emit('@TUNE id=1 cmd=SAVE txn=8 result=ACK');
+    expect(arb.getControlAuthority()).toBe('observe_only');
+    await flush();
+    expect(sg.value).toMatchObject({ outcome: 'SAVED', persisted: true, ramOnly: false });
+  });
+});
+
+describe('re-entrant setControlAuthority keeps causal order', () => {
+  it("a 'local' request from an arm-state listener is delivered after the 'observe_only' that caused it", async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    const events: string[] = [];
+    r.arb.onControlAuthorityChange((a) => events.push(a));
+    r.arb.onArmStateChange((s) => {
+      if (s === 'DISARMED') r.arb.setControlAuthority('local');
+    });
+    r.arb.setControlAuthority('observe_only');
+    expect(events).toEqual(['observe_only', 'local']);
+    expect(r.arb.getControlAuthority()).toBe('local');
+    expect(r.arb.getArmState()).toBe('DISARMED');
+  });
+
+  it("a 'local' request from an authority listener is delivered in commit order to every subscriber", async () => {
+    const r = await rig();
+    const seen: string[] = [];
+    r.arb.onControlAuthorityChange((a) => {
+      if (a === 'observe_only') r.arb.setControlAuthority('local');
+    });
+    r.arb.onControlAuthorityChange((a) => seen.push(a));
+    r.arb.setControlAuthority('observe_only');
+    expect(seen).toEqual(['observe_only', 'local']);
+    expect(r.arb.getControlAuthority()).toBe('local');
+    r.arb.setControlAuthority('observe_only'); // the queue was reset: later transitions behave normally
+    expect(seen).toEqual(['observe_only', 'local', 'observe_only', 'local']);
+  });
+
+  it('a throwing listener does not wedge the notification queue', async () => {
+    const r = await rig();
+    r.arb.onControlAuthorityChange(() => {
+      throw new Error('bad listener');
+    });
+    const seen: string[] = [];
+    r.arb.onControlAuthorityChange((a) => seen.push(a));
+    r.arb.setControlAuthority('observe_only');
+    r.arb.setControlAuthority('local');
+    expect(seen).toEqual(['observe_only', 'local']);
+  });
+});
+
 // ---- AuxSensorStore --------------------------------------------------------------------------------------
 
 function makeAux(opts: { max?: number; start?: number } = {}) {
@@ -541,9 +811,11 @@ const tactile = (over: Partial<AuxSensorInput> = {}): AuxSensorInput => ({
 
 describe('AuxSensorStore', () => {
   it('rejects invalid constructor capacities', () => {
-    for (const bad of [0, -1, 1.5, Number.NaN, Infinity, '5' as unknown as number]) {
+    for (const bad of [0, -1, 1.5, Number.NaN, Infinity, '5', null] as unknown as number[]) {
       expect(() => new AuxSensorStore({ maxSamplesPerChannel: bad }), String(bad)).toThrow(RangeError);
     }
+    expect(() => new AuxSensorStore({ now: 5 as unknown as () => number })).toThrow(TypeError);
+    expect(() => new AuxSensorStore({ now: null as unknown as () => number })).toThrow(TypeError);
   });
 
   it('validates channelId, values, nodeId and optional fields', () => {
@@ -587,6 +859,99 @@ describe('AuxSensorStore', () => {
     expect(store.ingest(tactile()).hostTimestampMs).toBe(1600);
     const stamps = store.getHistory('tactile.f1.tip').map((s) => s.hostTimestampMs);
     expect(stamps).toEqual([...stamps].sort((a, b) => a - b));
+  });
+
+  it('keeps an own "__proto__" meta entry as plain data (not swallowed by the prototype setter)', () => {
+    const { store } = makeAux();
+    const meta = JSON.parse('{"__proto__":"tag","gain":2}') as Record<string, string | number | boolean>;
+    const stored = store.ingest(tactile({ meta }));
+    expect(Object.prototype.hasOwnProperty.call(stored.meta, '__proto__')).toBe(true);
+    expect((stored.meta as Record<string, unknown>)['__proto__']).toBe('tag');
+    expect(stored.meta?.gain).toBe(2);
+    expect(Object.getPrototypeOf(stored.meta)).toBe(Object.prototype); // still a plain object
+    expect(Object.isFrozen(stored.meta)).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(meta, '__proto__')).toBe(true); // the caller's object is untouched
+  });
+
+  it('snapshots every input field exactly once, so a getter cannot change what is stored', () => {
+    const { store } = makeAux();
+    let reads = 0;
+    const sample = tactile({ unit: 'N' });
+    Object.defineProperty(sample, 'channelId', {
+      enumerable: true,
+      get: () => (reads++ === 0 ? 'tactile.f1.tip' : 'other.channel'),
+    });
+    const stored = store.ingest(sample);
+    expect(stored.channelId).toBe('tactile.f1.tip');
+    expect(reads).toBe(1);
+    expect(store.listChannels()).toEqual(['tactile.f1.tip']);
+  });
+
+  it('a clock that re-entrantly clear()s the channel still stores the sample', () => {
+    const clock = { t: 1000, hook: null as null | (() => void) };
+    const store = new AuxSensorStore({
+      now: () => {
+        clock.hook?.();
+        return clock.t;
+      },
+    });
+    store.ingest(tactile({ values: [1] }));
+    clock.hook = () => {
+      clock.hook = null;
+      store.clear('tactile.f1.tip');
+    };
+    const stored = store.ingest(tactile({ values: [2] }));
+    expect(stored.values).toEqual([2]);
+    expect(store.getLatest('tactile.f1.tip')?.values).toEqual([2]); // not lost on a detached record
+    expect(store.getHistory('tactile.f1.tip')).toHaveLength(1);
+  });
+
+  it('a clock that re-entrantly registers the channel with a conflicting source is rejected, not overwritten', () => {
+    const clock = { t: 1000, hook: null as null | (() => void) };
+    const store = new AuxSensorStore({
+      now: () => {
+        clock.hook?.();
+        return clock.t;
+      },
+    });
+    clock.hook = () => {
+      clock.hook = null;
+      store.ingest({ channelId: 'tactile.f1.tip', source: 'vision', values: [9], hostTimestampMs: 1 });
+    };
+    expect(() => store.ingest(tactile({ values: [2] }))).toThrow(RangeError);
+    expect(store.listChannels({ source: 'vision' })).toEqual(['tactile.f1.tip']);
+    expect(store.getHistory('tactile.f1.tip').map((s) => s.values[0])).toEqual([9]); // the conflicting registration survives
+    expect(store.listChannels({ source: 'tactile_mcu' })).toEqual([]);
+  });
+
+  it('a lock mismatch fails before the clock is consulted and does not advance the auto-stamp watermark', () => {
+    const { store, clock } = makeAux({ start: 1000 });
+    store.ingest(tactile({ nodeId: 1 }));
+    clock.t = 5000;
+    expect(() => store.ingest(tactile({ nodeId: 2 }))).toThrow(RangeError);
+    clock.t = 1100;
+    expect(store.ingest(tactile({ nodeId: 1 })).hostTimestampMs).toBe(1100); // not clamped up to 5000
+  });
+
+  it('a clock returning a non-number is rejected', () => {
+    const store = new AuxSensorStore({ now: () => '5' as unknown as number });
+    expect(() => store.ingest(tactile())).toThrow(RangeError);
+  });
+
+  it('exports frozen runtime allowlists', () => {
+    expect(Object.isFrozen(AUX_SENSOR_SOURCES)).toBe(true);
+    expect(Object.isFrozen(COORDINATE_FRAMES)).toBe(true);
+    expect(Object.isFrozen(HAND_TYPES)).toBe(true);
+    expect(Object.isFrozen(FINGER_LINK_NAMES)).toBe(true);
+    expect(() => (AUX_SENSOR_SOURCES as unknown as string[]).push('lidar')).toThrow(TypeError);
+    expect(() => (COORDINATE_FRAMES as unknown as string[]).push('lhs_y_up_m')).toThrow(TypeError);
+    expect([...AUX_SENSOR_SOURCES]).toEqual(['tactile_mcu', 'vision', 'vr', 'custom']);
+    expect([...COORDINATE_FRAMES]).toEqual(['rhs_z_up_mm']);
+    // validation still behaves after the failed mutation attempts
+    expect(() => makeAux().store.ingest(tactile({ source: 'lidar' as never }))).toThrow(RangeError);
+    const r = rawProfile('3f_human');
+    r.coordinateFrame = 'lhs_y_up_m';
+    expect(() => parseHandProfile(r)).toThrow(/coordinateFrame/);
   });
 
   it('keeps an explicit hostTimestampMs verbatim and it never moves the auto-stamp watermark', () => {

@@ -4,7 +4,7 @@
 
 export type AuxSensorSource = 'tactile_mcu' | 'vision' | 'vr' | 'custom';
 
-export const AUX_SENSOR_SOURCES: readonly AuxSensorSource[] = ['tactile_mcu', 'vision', 'vr', 'custom'];
+export const AUX_SENSOR_SOURCES: readonly AuxSensorSource[] = Object.freeze(['tactile_mcu', 'vision', 'vr', 'custom'] as const);
 export const DEFAULT_MAX_SAMPLES_PER_CHANNEL = 600;
 export const AUX_MIN_NODE_ID = 1;
 export const AUX_MAX_NODE_ID = 5;
@@ -59,51 +59,70 @@ function bad(message: string): never {
   throw new RangeError(message);
 }
 
-/** Validates a sample and returns the normalised, frozen pieces (without timestamp stamping). */
+/**
+ * Validates a sample and returns a snapshot of every field. Each input property is read exactly once, so getters or
+ * later mutation of the caller's object cannot change what is stored.
+ */
 function validateInput(sample: AuxSensorInput): {
   channelId: string;
+  source: AuxSensorSource;
   values: readonly number[];
+  nodeId?: number;
+  deviceTimestampMs?: number;
+  hostTimestampMs?: number;
+  unit?: string;
   meta?: Readonly<Record<string, AuxMetaValue>>;
 } {
   if (typeof sample !== 'object' || sample === null) throw new TypeError('sample must be an object');
-  const channelId = normId(sample.channelId);
+  const {
+    channelId: rawChannelId,
+    source,
+    values: rawValues,
+    nodeId,
+    deviceTimestampMs,
+    hostTimestampMs,
+    unit,
+    meta: rawMeta,
+  } = sample;
+  const channelId = normId(rawChannelId);
   if (channelId.length === 0) bad('channelId must be a non-empty string');
-  if (!AUX_SENSOR_SOURCES.includes(sample.source)) bad(`source must be one of ${AUX_SENSOR_SOURCES.join(', ')}`);
-  if (!Array.isArray(sample.values) || sample.values.length === 0) {
+  if (!AUX_SENSOR_SOURCES.includes(source)) bad(`source must be one of ${AUX_SENSOR_SOURCES.join(', ')}`);
+  if (!Array.isArray(rawValues) || rawValues.length === 0) {
     bad('values must be a non-empty array of finite numbers');
   }
   const values: number[] = [];
-  for (let i = 0; i < sample.values.length; i++) {
-    const v: unknown = i in sample.values ? sample.values[i] : undefined; // sparse holes are rejected too
+  for (let i = 0; i < rawValues.length; i++) {
+    const v: unknown = i in rawValues ? rawValues[i] : undefined; // sparse holes are rejected too
     if (typeof v !== 'number' || !Number.isFinite(v)) bad(`values[${i}] must be a finite number`);
     values.push(v);
   }
-  if (sample.nodeId !== undefined && !isNodeId(sample.nodeId)) {
+  if (nodeId !== undefined && !isNodeId(nodeId)) {
     bad(`nodeId must be an integer ${AUX_MIN_NODE_ID}..${AUX_MAX_NODE_ID}`);
   }
-  if (sample.deviceTimestampMs !== undefined && !Number.isFinite(sample.deviceTimestampMs)) {
+  if (deviceTimestampMs !== undefined && (typeof deviceTimestampMs !== 'number' || !Number.isFinite(deviceTimestampMs))) {
     bad('deviceTimestampMs must be a finite number');
   }
-  if (sample.hostTimestampMs !== undefined && !Number.isFinite(sample.hostTimestampMs)) {
+  if (hostTimestampMs !== undefined && (typeof hostTimestampMs !== 'number' || !Number.isFinite(hostTimestampMs))) {
     bad('hostTimestampMs must be a finite number');
   }
-  if (sample.unit !== undefined && (typeof sample.unit !== 'string' || sample.unit.trim().length === 0)) {
+  if (unit !== undefined && (typeof unit !== 'string' || unit.trim().length === 0)) {
     bad('unit must be a non-empty string');
   }
   let meta: Record<string, AuxMetaValue> | undefined;
-  if (sample.meta !== undefined) {
-    if (typeof sample.meta !== 'object' || sample.meta === null || Array.isArray(sample.meta)) {
+  if (rawMeta !== undefined) {
+    if (typeof rawMeta !== 'object' || rawMeta === null || Array.isArray(rawMeta)) {
       bad('meta must be a plain object');
     }
     meta = {};
-    for (const [k, v] of Object.entries(sample.meta)) {
+    for (const [k, v] of Object.entries(rawMeta)) {
       const ok = typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
       if (!ok) bad(`meta.${k} must be a string, finite number or boolean`);
-      meta[k] = v;
+      // defineProperty keeps an own '__proto__' key as plain data (plain assignment would hit the prototype setter).
+      Object.defineProperty(meta, k, { value: v, enumerable: true, configurable: true, writable: true });
     }
     Object.freeze(meta);
   }
-  return { channelId, values: Object.freeze(values), meta };
+  return { channelId, source, values: Object.freeze(values), nodeId, deviceTimestampMs, hostTimestampMs, unit, meta };
 }
 
 export class AuxSensorStore {
@@ -115,9 +134,14 @@ export class AuxSensorStore {
   private lastAutoStampMs = -Infinity;
 
   constructor(options: AuxSensorStoreOptions = {}) {
-    const max = options.maxSamplesPerChannel ?? DEFAULT_MAX_SAMPLES_PER_CHANNEL;
+    // Only `undefined` selects the default: an explicit null must reach the validation below.
+    const max =
+      options.maxSamplesPerChannel === undefined ? DEFAULT_MAX_SAMPLES_PER_CHANNEL : options.maxSamplesPerChannel;
     if (typeof max !== 'number' || !Number.isInteger(max) || max <= 0) {
       bad('maxSamplesPerChannel must be a positive integer');
+    }
+    if (options.now !== undefined && typeof options.now !== 'function') {
+      throw new TypeError('now must be a function');
     }
     this.max = max;
     this.clock = options.now ?? (() => Date.now());
@@ -125,32 +149,36 @@ export class AuxSensorStore {
 
   /** Validates and stores a defensive, frozen copy; returns that stored sample. */
   ingest(sample: AuxSensorInput): AuxSensorSample {
-    const { channelId, values, meta } = validateInput(sample);
-    let rec = this.channels.get(channelId);
-    if (rec && (rec.source !== sample.source || rec.nodeId !== sample.nodeId)) {
-      bad(`channel '${channelId}' is registered with a different source/nodeId; clear() it first`);
-    }
+    const snap = validateInput(sample);
+    const { channelId, source, values, nodeId, deviceTimestampMs, unit, meta } = snap;
+    const clash = (r: ChannelRecord | undefined): boolean => r !== undefined && (r.source !== source || r.nodeId !== nodeId);
+    const lockError = `channel '${channelId}' is registered with a different source/nodeId; clear() it first`;
+    // A lock mismatch fails before the clock is consulted, so it never advances the auto-stamp watermark.
+    if (clash(this.channels.get(channelId))) bad(lockError);
 
     // Auto-stamping is monotonic; an explicit finite host timestamp is preserved verbatim.
     let hostTimestampMs: number;
-    if (sample.hostTimestampMs !== undefined) {
-      hostTimestampMs = sample.hostTimestampMs;
+    if (snap.hostTimestampMs !== undefined) {
+      hostTimestampMs = snap.hostTimestampMs;
     } else {
       const now = this.clock();
-      if (!Number.isFinite(now)) bad('clock returned a non-finite timestamp');
+      if (typeof now !== 'number' || !Number.isFinite(now)) bad('clock returned a non-finite timestamp');
+      // The clock callback may have re-entered clear()/ingest(): look the channel up again and re-check its lock.
+      if (clash(this.channels.get(channelId))) bad(lockError);
       hostTimestampMs = Math.max(now, this.lastAutoStampMs);
       this.lastAutoStampMs = hostTimestampMs;
     }
 
-    const stored: AuxSensorSample = { channelId, source: sample.source, hostTimestampMs, values };
-    if (sample.deviceTimestampMs !== undefined) stored.deviceTimestampMs = sample.deviceTimestampMs;
-    if (sample.nodeId !== undefined) stored.nodeId = sample.nodeId;
-    if (sample.unit !== undefined) stored.unit = sample.unit;
+    const stored: AuxSensorSample = { channelId, source, hostTimestampMs, values };
+    if (deviceTimestampMs !== undefined) stored.deviceTimestampMs = deviceTimestampMs;
+    if (nodeId !== undefined) stored.nodeId = nodeId;
+    if (unit !== undefined) stored.unit = unit;
     if (meta !== undefined) stored.meta = meta;
     Object.freeze(stored);
 
+    let rec = this.channels.get(channelId); // no user code runs between this lookup and the insert below
     if (!rec) {
-      rec = { source: sample.source, nodeId: sample.nodeId, buf: [], head: 0 };
+      rec = { source, nodeId, buf: [], head: 0 };
       this.channels.set(channelId, rec);
     }
     if (rec.buf.length < this.max) {

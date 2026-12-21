@@ -98,7 +98,7 @@ export class WebSerialTransport implements ITransport {
   private readonly stateCbs = new Set<(connected: boolean) => void>();
 
   constructor(private readonly options: WebSerialOptions = {}) {
-    this.baudRate = validateBaudRate(options.baudRate ?? DEFAULT_BAUD_RATE);
+    this.baudRate = validateBaudRate(options.baudRate === undefined ? DEFAULT_BAUD_RATE : options.baudRate);
   }
 
   isConnected(): boolean {
