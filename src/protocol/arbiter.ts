@@ -127,8 +127,13 @@ export interface SgResult {
 export const MIN_POS_FLUSH_INTERVAL_MS = 10;
 export const MAX_POS_FLUSH_INTERVAL_MS = 1000;
 
-/** Verbatim read-only hub CLI forms that sendRaw() still accepts in 'observe_only' (compared after whitespace normalisation). */
-const OBSERVE_ONLY_RAW_RE = /^(?:STATUS|HELP|\?|TELEM (?:ALL|OFF|[1-5]))$/i;
+/**
+ * Hub CLI forms that sendRaw() still accepts in 'observe_only' (compared after whitespace normalisation). Only
+ * non-destructive monitoring: `TELEM <1-5|ALL>` can merely ENABLE a telemetry stream, whereas `TELEM OFF` disables
+ * hub-wide telemetry and would blind the external controller that owns the link, so it is blocked like any other
+ * mutating form.
+ */
+const OBSERVE_ONLY_RAW_RE = /^(?:STATUS|HELP|\?|TELEM (?:ALL|[1-5]))$/i;
 
 export interface ArbiterOptions {
   store?: NodeStore;
@@ -976,7 +981,9 @@ export class CommandArbiter {
     return this.transport.sendLine(`MODE ${target} ${mode}`);
   }
 
+  /** Enabling telemetry (`1..5` / `ALL`) is monitoring and stays allowed in observe_only; `OFF` disables it hub-wide. */
   requestTelem(target: NodeId | 'ALL' | 'OFF'): Promise<void> {
+    if (target === 'OFF') this.requireLocal();
     if (target !== 'ALL' && target !== 'OFF') reqNodeId(target);
     this.requireConnected();
     return this.transport.sendLine(`TELEM ${target}`);
@@ -997,7 +1004,7 @@ export class CommandArbiter {
       throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
     }
     if (this.authority !== 'local' && !OBSERVE_ONLY_RAW_RE.test(line.trim().replace(/[ \t]+/g, ' '))) {
-      throw new ArbiterError('OBSERVE_ONLY', 'only read-only TELEM <1-5|ALL|OFF>, STATUS, HELP and ? are allowed in observe_only');
+      throw new ArbiterError('OBSERVE_ONLY', 'only read-only TELEM <1-5|ALL>, STATUS, HELP and ? are allowed in observe_only');
     }
     if (STRUCTURED_ONLY.includes(verb)) {
       throw new ArbiterError('USE_STRUCTURED_API', `${verb} must be sent through its structured arbiter API`);

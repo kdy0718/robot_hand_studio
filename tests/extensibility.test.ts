@@ -343,15 +343,60 @@ describe("arbiter control authority: 'observe_only' blocking", () => {
     expect(r.mock.hostLines.slice(-3)).toEqual(['TELEM ALL', 'STATUS', 'MODE 1 IDLE']);
   });
 
-  it('sendRaw allows only exact read-only TELEM/STATUS/HELP/? forms (trimmed, case-insensitive)', async () => {
+  it('sendRaw allows only exact read-only TELEM <1-5|ALL>/STATUS/HELP/? forms (trimmed, case-insensitive)', async () => {
     const r = await rig();
     r.arb.setControlAuthority('observe_only');
-    const okLines = ['TELEM ALL', '  telem   off ', 'TELEM 3', 'status', 'HELP', '?', '\tstatus\t'];
+    const okLines = ['TELEM ALL', '  telem   all ', 'TELEM 3', 'status', 'HELP', '?', '\tstatus\t'];
     for (const ok of okLines) expect(await codeOf(() => r.arb.sendRaw(ok)), ok).toBeUndefined();
     const noLines = ['STATUS 1', 'TELEM 100', 'TELEM', 'TELEM ALL x', 'TELEM 6', 'TELEM 0', 'HELP POS', '? x', 'STOP', 'STOP 1', ''];
     for (const no of noLines) expect(await codeOf(() => r.arb.sendRaw(no)), no).toBe('OBSERVE_ONLY');
     expect(await codeOf(() => r.arb.sendRaw('WIFI x'))).toBe('ADMIN_BLOCKED'); // admin verbs stay refused regardless
     expect(r.mock.hostLines.slice(-7)).toEqual(okLines);
+  });
+
+  it('blocks TELEM OFF and every mutating TELEM <arg> form in observe_only (no hub-wide telemetry shutdown)', async () => {
+    const r = await rig();
+    const lines: string[] = [];
+    r.mock.onLine((l) => lines.push(l));
+    await r.advance(150); // telemetry is streaming (TELEM ALL was sent on connect)
+    expect(lines.some((l) => l.startsWith('@TELEM'))).toBe(true);
+    r.arb.setControlAuthority('observe_only');
+    const before = r.mock.hostLines.length;
+    const offForms = ['TELEM OFF', 'telem off', '  Telem   OFF  ', '\tTELEM\tOFF\t', 'TELEM  off'];
+    for (const f of offForms) expect(syncCodeOf(() => r.arb.sendRaw(f)), f).toBe('OBSERVE_ONLY');
+    const otherArgs = ['TELEM ON', 'TELEM 100', 'TELEM 0', 'TELEM 6', 'TELEM -1', 'TELEM ALL OFF', 'TELEM OFF ALL', 'TELEM 1 2', 'TELEM1', 'TELEM'];
+    for (const f of otherArgs) expect(syncCodeOf(() => r.arb.sendRaw(f)), f).toBe('OBSERVE_ONLY');
+    // The structured API is gated the same way, synchronously, before any write.
+    expect(syncCodeOf(() => r.arb.requestTelem('OFF'))).toBe('OBSERVE_ONLY');
+    expect(r.mock.hostLines).toHaveLength(before); // nothing reached the transport
+    await r.advance(300);
+    expect(r.mock.hostLines).toHaveLength(before);
+    lines.length = 0;
+    await r.advance(200);
+    expect(lines.some((l) => l.startsWith('@TELEM'))).toBe(true); // the stream is still running
+    expect(r.mock.hostLines.filter((l) => /telem\s+off/i.test(l))).toEqual([]);
+    // Enabling telemetry remains monitoring and is still allowed.
+    await r.arb.requestTelem('ALL');
+    await r.arb.requestTelem(2);
+    await r.arb.sendRaw('TELEM 3');
+    expect(r.mock.hostLines.slice(-3)).toEqual(['TELEM ALL', 'TELEM 2', 'TELEM 3']);
+  });
+
+  it("TELEM OFF is permitted again after returning to 'local'", async () => {
+    const r = await rig();
+    const lines: string[] = [];
+    r.mock.onLine((l) => lines.push(l));
+    r.arb.setControlAuthority('observe_only');
+    expect(syncCodeOf(() => r.arb.requestTelem('OFF'))).toBe('OBSERVE_ONLY');
+    expect(syncCodeOf(() => r.arb.sendRaw('TELEM OFF'))).toBe('OBSERVE_ONLY');
+    r.arb.setControlAuthority('local');
+    await r.arb.requestTelem('OFF');
+    await r.arb.sendRaw('TELEM OFF');
+    expect(r.mock.hostLines.slice(-2)).toEqual(['TELEM OFF', 'TELEM OFF']);
+    await r.advance(300);
+    lines.length = 0;
+    await r.advance(300);
+    expect(lines.filter((l) => l.startsWith('@TELEM'))).toEqual([]); // the mock hub stopped streaming
   });
 });
 
