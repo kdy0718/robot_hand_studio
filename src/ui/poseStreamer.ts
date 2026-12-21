@@ -26,6 +26,8 @@ export class PoseStreamer {
   /** Nodes the user explicitly targeted since the last clear(); unseeded nodes are never streamed implicitly. */
   private readonly targeted = new Set<number>();
   sentCount = 0;
+  /** Bumped by clear() / seedFromTelemetry() so a late refused pos() can never touch the new epoch. */
+  private gen = 0;
 
   constructor(
     private readonly port: StreamPort,
@@ -34,6 +36,7 @@ export class PoseStreamer {
 
   /** Cancels active playback immediately and forgets what was sent (E-STOP, DISARMED, observe_only, disconnect). */
   clear(): void {
+    this.gen++;
     this.engine.abort();
     this.lastSent.clear();
     this.targeted.clear();
@@ -46,6 +49,7 @@ export class PoseStreamer {
 
   /** Copies fresh telemetry into the engine and records it as already sent, so arming cannot move the hand. */
   seedFromTelemetry(live: Map<number, TelemetryAngles>): void {
+    this.gen++;
     const seeded: PoseTargets = {};
     for (const [id, t] of live) {
       if (t.online && t.fresh) seeded[id] = { sg90: t.sg90, mcp: t.mcp, pip: t.pip };
@@ -55,7 +59,10 @@ export class PoseStreamer {
     this.lastSent.clear();
     this.targeted.clear();
     const cur = this.engine.getCurrent();
-    for (const id of Object.keys(seeded)) this.lastSent.set(Number(id), key(cur[Number(id)]));
+    for (const id of Object.keys(seeded)) {
+      const c = cur[Number(id)];
+      if (c) this.lastSent.set(Number(id), key(c));
+    }
   }
 
   /** Advances the engine; streams changed targets when live. Returns the engine pose. */
@@ -67,9 +74,16 @@ export class PoseStreamer {
       if (!this.lastSent.has(id) && !this.targeted.has(id)) continue; // never stream an unseeded, untargeted node
       const sig = key(t);
       if (this.lastSent.get(id) === sig) continue;
+      const callGen = this.gen;
       this.lastSent.set(id, sig);
       this.sentCount++;
-      void this.port.pos(id, t.sg90, t.mcp, t.pip); // facade never rejects; refusals surface in the status line
+      // The facade never rejects; a refused (false) setpoint is rolled back so the next live step() retries it.
+      void this.port.pos(id, t.sg90, t.mcp, t.pip).then((ok) => {
+        if (!ok) {
+          this.sentCount = Math.max(0, this.sentCount - 1);
+          if (this.gen === callGen && this.lastSent.get(id) === sig) this.lastSent.delete(id);
+        }
+      });
     }
     return pose;
   }

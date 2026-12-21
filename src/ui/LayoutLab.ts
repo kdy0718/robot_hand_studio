@@ -37,7 +37,7 @@ export class LayoutLab {
   private liveState: LiveState = { pending: false, metrics: { workspace: null, grasp: null }, error: null };
   private compareRows: SnapshotComparisonRow[] | null = null;
   private compareErr: string | null = null;
-  private syncers: Array<() => void> = [];
+  private syncers: Array<(force?: boolean) => void> = [];
   private readonly fingerBox = el('div', 'lab-fingers');
   private readonly globalBox = el('div', 'lab-global');
   private readonly previewBox = el('div', 'lab-preview');
@@ -104,7 +104,7 @@ export class LayoutLab {
       this.overlayDirty = true;
       this.sched.scheduleLive(this.ctl.draft, this.ctl.getTestObject());
     });
-    this.presetSel.addEventListener('change', () => this.applyEdit(this.ctl.selectPreviewPreset(this.presetSel.value), false));
+    this.presetSel.addEventListener('change', () => this.applyPreviewEdit(this.ctl.selectPreviewPreset(this.presetSel.value), true));
     saveSnap.addEventListener('click', () => {
       const r = this.ctl.saveSnapshot(this.nameInput.value);
       if (!r.ok) return host.say(`Snapshot refused: ${r.error}`, true);
@@ -166,15 +166,26 @@ export class LayoutLab {
   private applyEdit(r: EditResult, reclamped: boolean): void {
     if (!r.ok) {
       this.host.say(`Layout edit rejected: ${r.error}`, true);
-      this.syncAll(); // snap the inputs back to the accepted values
+      this.syncAll(true); // force the inputs (even a focused one) back to the accepted values
       return;
     }
     if (reclamped) this.syncAll();
     this.changed();
   }
 
-  private syncAll(): void {
-    for (const s of this.syncers) s();
+  /** Preview-only edits (preset / angle sliders): update ghost + FK overlay without a rig rebuild or analysis rerun. */
+  private applyPreviewEdit(r: EditResult, syncControls: boolean): void {
+    if (!r.ok) {
+      this.host.say(`Layout edit rejected: ${r.error}`, true);
+      this.syncAll(true);
+      return;
+    }
+    if (syncControls) this.syncAll();
+    this.overlayDirty = true;
+  }
+
+  private syncAll(force = false): void {
+    for (const s of this.syncers) s(force);
   }
 
   private onLive(s: LiveState): void {
@@ -210,7 +221,7 @@ export class LayoutLab {
 
   private pair(label: string, lo: number, hi: number, step: number, get: () => number, set: (v: number) => EditResult, reclamp = false): NumberPair {
     const p = numberPair(label, lo, hi, step, (v) => this.applyEdit(set(v), reclamp));
-    const sync = (): void => p.set(get());
+    const sync = (force = false): void => p.set(get(), force);
     this.syncers.push(sync);
     sync();
     return p;
@@ -248,17 +259,18 @@ export class LayoutLab {
       box.appendChild(el('strong', '', `${f.label} (F${f.nodeId})`));
       for (const j of EDITABLE_JOINTS) {
         const flex = j !== 'sg90';
-        const p = this.pair(
+        const p = numberPair(
           j.toUpperCase(), flex ? FLEX_MIN_DEG : -180, flex ? FLEX_MAX_DEG : 180, 1,
-          () => this.ctl.getPreviewPose()[f.nodeId]?.[j] ?? 0,
-          (v) => this.ctl.setPreviewAngle(f.nodeId, j, v),
+          (v) => this.applyPreviewEdit(this.ctl.setPreviewAngle(f.nodeId, j, v), false),
         );
-        const rng = (): void => {
+        // Bounds are applied BEFORE the value so a narrowed range cannot clip the freshly assigned value.
+        const syncPreview = (force = false): void => {
           const jj = fingerOf(f.nodeId)?.joints[j];
           if (jj) p.setBounds(Math.max(jj.minDeg, flex ? FLEX_MIN_DEG : -180), Math.min(jj.maxDeg, flex ? FLEX_MAX_DEG : 180));
+          p.set(this.ctl.getPreviewPose()[f.nodeId]?.[j] ?? 0, force);
         };
-        this.syncers.push(rng);
-        rng();
+        this.syncers.push(syncPreview);
+        syncPreview();
         box.appendChild(p.root);
       }
       this.previewBox.appendChild(box);

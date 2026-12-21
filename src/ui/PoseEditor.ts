@@ -95,7 +95,17 @@ export class PoseEditor {
     this.presetSel.addEventListener('change', () => {
       if (!h.applyPreset(this.presetSel.value)) h.say('Preset not applied (E-STOP latched or observe-only)', true);
     });
-    this.speed.addEventListener('change', () => h.setMaxDegPerSec(Number(this.speed.value)));
+    this.speed.addEventListener('change', () => {
+      const raw = this.speed.value.trim();
+      const v = Number(raw);
+      if (raw === '' || !Number.isFinite(v) || v <= 0) {
+        this.speed.value = String(h.getMaxDegPerSec());
+        h.say('Speed limit must be a positive number (5..360 deg/s)', true);
+        return;
+      }
+      h.setMaxDegPerSec(Math.min(360, Math.max(5, v)));
+      this.speed.value = String(h.getMaxDegPerSec());
+    });
     this.ghost.addEventListener('click', () => {
       const on = this.ghost.getAttribute('aria-pressed') !== 'true';
       this.ghost.setAttribute('aria-pressed', String(on));
@@ -122,14 +132,25 @@ export class PoseEditor {
     this.fileInput.addEventListener('change', () => void this.importFile());
   }
 
+  /** Rebuilds the preset / custom dropdowns, keeping the current selection when it still exists. */
   refreshLists(): void {
+    const prevPreset = this.presetSel.value;
+    const prevCustom = this.customSel.value;
     this.presetSel.length = 0;
     for (const p of this.host.listPresets()) this.presetSel.add(new Option(p.name, p.id));
     this.customSel.length = 0;
     for (const n of this.host.listCustom()) this.customSel.add(new Option(n, n));
+    if (Array.from(this.presetSel.options).some((o) => o.value === prevPreset)) this.presetSel.value = prevPreset;
+    if (Array.from(this.customSel.options).some((o) => o.value === prevCustom)) this.customSel.value = prevCustom;
+    this.syncConnectionState();
+  }
+
+  /** Cheap per-session-event update: profile selector value + lock state only (dropdown selections untouched). */
+  syncConnectionState(): void {
     this.profileSel.value = this.host.getProfileId();
-    this.profileSel.disabled = this.host.isConnected();
-    this.profileSel.title = this.host.isConnected() ? 'Disconnect to change the profile' : '';
+    const locked = this.host.isConnected();
+    this.profileSel.disabled = locked;
+    this.profileSel.title = locked ? 'Disconnect to change the profile' : '';
   }
 
   private async importFile(): Promise<void> {

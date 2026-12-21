@@ -73,6 +73,8 @@ export class LayoutDraftController {
   private draftProfile: HandProfile;
   private sourcePresets: PosePreset[];
   private preview: PoseTargets = {};
+  /** Unclamped requested preview angles: `preview` is always derived from this, so widening limits restores them. */
+  private sourcePreview: PoseTargets = {};
   private previewPresetId = '';
   private objectOn = false;
   private objectDefault: TestObject;
@@ -196,11 +198,20 @@ export class LayoutDraftController {
 
   // ---- clamping ----------------------------------------------------------------------------------
 
-  /** Preview pose is clamped in place; draft presets are re-derived from the unclamped sources (non-destructive). */
+  /**
+   * Preview pose and draft presets are both re-derived from their unclamped sources (non-destructive). Rebuilt strictly
+   * over the current draft fingers, so a snapshot with a different finger set cannot crash or leave stale node ids.
+   */
   private reclamp(): void {
+    const nextSource: PoseTargets = {};
+    const nextPreview: PoseTargets = {};
     for (const f of this.draftProfile.fingers) {
-      this.preview[f.nodeId] = clampAngles(f, this.preview[f.nodeId]);
+      const raw = this.sourcePreview[f.nodeId] ?? this.preview[f.nodeId] ?? { sg90: 0, mcp: 0, pip: 0 };
+      nextSource[f.nodeId] = { ...raw };
+      nextPreview[f.nodeId] = clampAngles(f, raw);
     }
+    this.sourcePreview = nextSource;
+    this.preview = nextPreview;
     this.draftProfile.presets = this.sourcePresets.map((p) => ({
       id: p.id,
       name: p.name,
@@ -222,7 +233,11 @@ export class LayoutDraftController {
 
   private resetPreview(): void {
     this.preview = {};
-    for (const f of this.draftProfile.fingers) this.preview[f.nodeId] = clampAngles(f, { sg90: 0, mcp: 0, pip: 0 });
+    this.sourcePreview = {};
+    for (const f of this.draftProfile.fingers) {
+      this.sourcePreview[f.nodeId] = { sg90: 0, mcp: 0, pip: 0 };
+      this.preview[f.nodeId] = clampAngles(f, { sg90: 0, mcp: 0, pip: 0 });
+    }
     const first = this.draftProfile.presets[0];
     this.previewPresetId = first ? first.id : '';
   }
@@ -232,7 +247,9 @@ export class LayoutDraftController {
     if (!f) return fail(`unknown nodeId ${nodeId}`);
     if (!(EDITABLE_JOINTS as readonly string[]).includes(joint)) return fail(`unknown joint '${joint}'`);
     if (!finite(deg)) return fail('angle must be a finite number');
-    this.preview[nodeId] = clampAngles(f, { ...this.preview[nodeId], [joint]: deg });
+    const cur = this.sourcePreview[nodeId] ?? this.preview[nodeId] ?? { sg90: 0, mcp: 0, pip: 0 };
+    this.sourcePreview[nodeId] = { ...cur, [joint]: deg };
+    this.preview[nodeId] = clampAngles(f, this.sourcePreview[nodeId]);
     this.touch();
     return OK;
   }
@@ -241,9 +258,12 @@ export class LayoutDraftController {
     const p = this.draftProfile.presets.find((x) => x.id === id);
     if (!p) return fail(`unknown preset '${id}'`);
     this.previewPresetId = id;
-    for (const [k, t] of Object.entries(p.targets)) {
+    const sp = this.sourcePresets.find((x) => x.id === id) ?? p; // unclamped targets keep widening non-destructive
+    for (const [k, t] of Object.entries(sp.targets)) {
       const f = this.finger(Number(k));
-      if (f) this.preview[f.nodeId] = clampAngles(f, t);
+      if (!f) continue;
+      this.sourcePreview[f.nodeId] = { ...t };
+      this.preview[f.nodeId] = clampAngles(f, t);
     }
     this.touch();
     return OK;
@@ -303,6 +323,9 @@ export class LayoutDraftController {
     this.sourcePresets = deepCopy(s.sourcePresets);
     this.objectDefault = defaultTestObject(this.draftProfile);
     this.reclamp();
+    if (!this.draftProfile.presets.some((p) => p.id === this.previewPresetId)) {
+      this.previewPresetId = this.draftProfile.presets[0]?.id ?? '';
+    }
     this.touch();
     return OK;
   }

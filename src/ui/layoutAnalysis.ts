@@ -97,17 +97,30 @@ export class LayoutAnalysisScheduler {
     const stale = (): boolean => this.disposed || token !== this.liveToken;
     try {
       const w = await this.runTask(this.o.live, { kind: 'workspace', profile, options: { voxelSizeMm: 6 } });
-      if (stale() || w.kind !== 'workspace') return;
+      if (stale()) return;
+      if (w.kind !== 'workspace') {
+        this.o.onLive({ pending: false, metrics: this.metrics, error: `unexpected analysis result '${w.kind}'` });
+        return;
+      }
       let grasp: LiveMetrics['grasp'] = null;
       if (testObject) {
         const g = await this.runTask(this.o.live, { kind: 'grasp', profile, testObject });
-        if (stale() || g.kind !== 'grasp') return;
+        if (stale()) return;
+        if (g.kind !== 'grasp') {
+          this.o.onLive({ pending: false, metrics: this.metrics, error: `unexpected analysis result '${g.kind}'` });
+          return;
+        }
         grasp = { score: g.result.graspScore, contacts: g.result.contactCount };
       }
       this.metrics = { workspace: w.result, grasp };
       this.o.onLive({ pending: false, metrics: this.metrics, error: null });
     } catch (err) {
-      if (err instanceof AnalysisCancelledError || stale()) return; // superseded: never flash an error
+      if (stale()) return; // superseded or disposed: stay silent
+      if (err instanceof AnalysisCancelledError) {
+        // The current request was cancelled without a replacement: clear "computing..." without flashing an error.
+        this.o.onLive({ pending: false, metrics: this.metrics, error: null });
+        return;
+      }
       this.o.onLive({ pending: false, metrics: this.metrics, error: msg(err) });
     }
   }
@@ -126,10 +139,18 @@ export class LayoutAnalysisScheduler {
       const stale = (): boolean => this.disposed || token !== this.compareToken;
       try {
         const r = await this.runTask(this.o.compare, { kind: 'compare', snapshots });
-        if (stale() || r.kind !== 'compare') return;
+        if (stale()) return;
+        if (r.kind !== 'compare') {
+          this.o.onCompare({ pending: false, rows: null, error: `unexpected analysis result '${r.kind}'` });
+          return;
+        }
         this.o.onCompare({ pending: false, rows: r.result, error: null });
       } catch (err) {
-        if (err instanceof AnalysisCancelledError || stale()) return;
+        if (stale()) return;
+        if (err instanceof AnalysisCancelledError) {
+          this.o.onCompare({ pending: false, rows: null, error: null });
+          return;
+        }
         this.o.onCompare({ pending: false, rows: null, error: msg(err) });
       }
     })();

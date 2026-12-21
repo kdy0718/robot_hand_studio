@@ -98,39 +98,56 @@ async function main(): Promise<void> {
     getDestination: (id) => destination[id],
     setTarget: (id, target: PoseTarget) => {
       if (!canDrivePose()) return say('Motion controls are disabled (observe-only, DISARMED or E-STOP)', true);
+      // Validate with the engine FIRST: a rejected target must not mutate destination / streamer.
+      if (!poseEngine.startTarget({ [id]: target })) return say('Target rejected', true);
       destination = { ...destination, [id]: target };
       streamer.markTargeted([id]);
-      poseEngine.startTarget({ [id]: target });
       refreshGhost();
     },
   });
 
   const applyTargets = (t: PoseTargets): boolean => {
     if (!canDrivePose()) return false;
-    destination = { ...destination, ...cloneTargets(t) };
-    streamer.markTargeted(Object.keys(t).map(Number));
-    if (!poseEngine.startTarget(t)) return false;
+    const next = cloneTargets(t);
+    if (!poseEngine.startTarget(next)) return false;
+    destination = { ...destination, ...next };
+    streamer.markTargeted(Object.keys(next).map(Number));
     refreshGhost();
     table.syncTargets();
     return true;
   };
 
+  let profileLoadToken = 0;
+
   async function selectProfile(id: string): Promise<boolean> {
     const entry = PROFILES.find((p) => p.id === id);
     if (!entry) return false;
-    if (session.connected) {
+    if (session.connected || session.connecting) {
       say('Disconnect before switching profile', true);
       return false;
     }
+    const token = ++profileLoadToken;
     try {
       const loaded = await loadProfileByPath(entry.path);
+      if (token !== profileLoadToken) return false; // a newer profile request owns the switch
+      if (session.connected || session.connecting) {
+        say('Profile switch aborted: connection active', true);
+        poseEditor.syncConnectionState();
+        return false;
+      }
+      const cfgErr = session.configure(session.transportKind, loaded.fingers.map((f) => f.nodeId), session.baudRate);
+      if (cfgErr) {
+        say(`Profile switch refused: ${cfgErr}`, true);
+        poseEditor.syncConnectionState();
+        return false;
+      }
       profile = loaded;
       poseEngine.setProfile(loaded);
+      for (const [name, targets] of customMap()) poseEngine.setCustom(name, cloneTargets(targets)); // restore this profile's saved poses
       destination = poseEngine.getCurrent();
       interpolator.clear();
       for (const f of loaded.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
       streamer.clear();
-      session.configure(session.transportKind, loaded.fingers.map((f) => f.nodeId));
       if (viewerMode === 'twin') viewer.setProfile(loaded);
       table.setProfile(loaded);
       poseEditor.refreshLists();
@@ -167,7 +184,7 @@ async function main(): Promise<void> {
     exportPoseJson: (n, t) => poseEngine.exportPoseJson(n, t),
     importPoseJson: (text) => poseEngine.importPoseJson(text),
     say,
-    isConnected: () => session.connected,
+    isConnected: () => session.connected || session.connecting,
   });
 
   // ---- persistent top bar ---------------------------------------------------------------------------
@@ -208,8 +225,16 @@ async function main(): Promise<void> {
   new RawCLI().render(graphHost);
 
   // ---- single viewer: scene mode switch --------------------------------------------------------------
+  let sinceSampleMs = 0; // declared before enterMode so a tab switch can reset the sample clock
   const enterMode = (mode: 'twin' | 'layout'): void => {
     viewerMode = mode;
+    sinceSampleMs = 0; // the Layout Lab dwell time must never be replayed into streamer.step() on return
+    if (mode === 'layout' && poseEngine.isActive()) {
+      resetPlayback();
+      destination = poseEngine.getCurrent();
+      table.syncTargets();
+      say('Active pose transition stopped on entering Layout Lab');
+    }
     lab.setActive(mode === 'layout');
     if (mode === 'twin') {
       viewer.setProfile(profile); // clears the lab overlays and ghost
@@ -222,12 +247,19 @@ async function main(): Promise<void> {
   });
 
   // ---- session events ---------------------------------------------------------------------------------
-  session.subscribe((e) => {
+  let wasConnected = session.connected;
+  const unsubSession = session.subscribe((e) => {
     if (e.type === 'message') say(e.text, e.error);
-    if (e.type === 'disarmed' || e.type === 'estop') {
+    if (
+      e.type === 'disarmed' ||
+      e.type === 'estop' ||
+      session.authority === 'observe_only' ||
+      (wasConnected && !session.connected)
+    ) {
       resetPlayback(); // pose streaming cleared on E-STOP / DISARMED / observe_only / disconnect
       table.resetRawInputs();
     }
+    wasConnected = session.connected;
     if (e.type === 'estopCleared') {
       poseEngine.clearEmergencyStop();
       // Arming never moves the hand: copy live telemetry into the engine before anything can be streamed.
@@ -236,10 +268,11 @@ async function main(): Promise<void> {
         destination = poseEngine.getCurrent();
         table.syncTargets();
       }
+      refreshGhost();
     }
     estopBar.refresh();
     table.update(performance.now());
-    poseEditor.refreshLists();
+    poseEditor.syncConnectionState(); // never rebuild the dropdowns on every session event
   });
 
   const cfgErr = session.configure('mock', profile.fingers.map((f) => f.nodeId));
@@ -248,56 +281,89 @@ async function main(): Promise<void> {
   viewer.setProfile(profile);
   for (const f of profile.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
   viewer.setGhostTarget(destination);
-  new ResizeObserver(() => viewer.resize()).observe(shell.viewport);
+  const resizeObserver = new ResizeObserver(() => viewer.resize());
+  resizeObserver.observe(shell.viewport);
   say(`${profile.name} | ${profile.fingers.length} fingers | offline preview`);
 
   // ---- render loop: one rAF for the single viewer ---------------------------------------------------
   let lastFrameMs = performance.now();
-  let sinceSampleMs = 0;
   let sinceUiMs = 0;
+  let rafId = 0;
   const statusMap = new Map<number, LinkStatusInput | null>();
 
   function frame(nowMs: number): void {
-    const dt = Math.min(100, Math.max(0, nowMs - lastFrameMs));
-    lastFrameMs = nowMs;
-    sinceSampleMs += dt;
-    sinceUiMs += dt;
-    if (viewerMode === 'layout') {
-      lab.frame();
-      const preview = new Map<number, JointAngles>();
-      for (const [k, t] of Object.entries(lab.getPreviewPose())) preview.set(Number(k), t);
-      viewer.setStatuses(null);
-      viewer.applyPose(preview); // local FK only: the draft preview never reaches hardware
-    } else {
-      if (sinceSampleMs >= SAMPLE_INTERVAL_MS) {
-        const pose = streamer.step(sinceSampleMs); // streams to pos() only while live (connected + local + ARMED)
-        sinceSampleMs = 0;
-        statusMap.clear();
-        for (const f of profile.fingers) {
-          const n = session.connected ? session.store.get(f.nodeId) : undefined;
-          if (n && n.online) {
-            interpolator.pushSample(f.nodeId, { sg90: n.sg90, mcp: n.mcp, pip: n.pip }, nowMs); // live telemetry
-            statusMap.set(f.nodeId, { flags: n.flags, mode: n.mode, pwma: n.pwma, pwmb: n.pwmb });
-          } else {
-            const t = pose[f.nodeId]; // offline preview (or an offline node): local PoseEngine
-            if (t) interpolator.pushSample(f.nodeId, t, nowMs);
-            statusMap.set(f.nodeId, null);
+    try {
+      const dt = Math.min(100, Math.max(0, nowMs - lastFrameMs));
+      lastFrameMs = nowMs;
+      sinceUiMs += dt;
+      if (viewerMode === 'layout') {
+        lab.frame();
+        const preview = new Map<number, JointAngles>();
+        for (const [k, t] of Object.entries(lab.getPreviewPose())) preview.set(Number(k), t);
+        viewer.setStatuses(null);
+        viewer.applyPose(preview); // local FK only: the draft preview never reaches hardware
+      } else {
+        sinceSampleMs += dt; // only the twin tab accumulates sample time (Layout Lab dwell is never replayed)
+        if (sinceSampleMs >= SAMPLE_INTERVAL_MS) {
+          const stepDt = Math.min(sinceSampleMs, 100); // never let one step exceed the speed-limit window
+          sinceSampleMs = 0;
+          const pose = streamer.step(stepDt); // streams to pos() only while live (connected + local + ARMED)
+          statusMap.clear();
+          for (const f of profile.fingers) {
+            const n = session.connected ? session.store.get(f.nodeId) : undefined;
+            if (n && n.online) {
+              interpolator.pushSample(f.nodeId, { sg90: n.sg90, mcp: n.mcp, pip: n.pip }, nowMs); // live telemetry
+              statusMap.set(f.nodeId, { flags: n.flags, mode: n.mode, pwma: n.pwma, pwmb: n.pwmb });
+            } else {
+              const t = pose[f.nodeId]; // offline preview (or an offline node): local PoseEngine
+              if (t) interpolator.pushSample(f.nodeId, t, nowMs);
+              statusMap.set(f.nodeId, null);
+            }
           }
+          viewer.setStatuses(statusMap);
         }
-        viewer.setStatuses(statusMap);
+        interpolator.step(dt);
+        viewer.applyPose(interpolator.getAll());
       }
-      interpolator.step(dt);
-      viewer.applyPose(interpolator.getAll());
+      if (sinceUiMs >= UI_INTERVAL_MS) {
+        sinceUiMs = 0;
+        table.update(nowMs);
+        estopBar.refresh();
+      }
+      viewer.renderFrame(nowMs);
+      rafId = requestAnimationFrame(frame);
+    } catch (err) {
+      // A fatal render error stops the loop: halt local playback AND hardware motion instead of abandoning a live hand.
+      poseEngine.emergencyStop();
+      resetPlayback();
+      table.resetRawInputs();
+      void session.emergencyStop();
+      say(`Render loop halted: ${err instanceof Error ? err.message : String(err)}`, true);
     }
-    if (sinceUiMs >= UI_INTERVAL_MS) {
-      sinceUiMs = 0;
-      table.update(nowMs);
-      estopBar.refresh();
-    }
-    viewer.renderFrame(nowMs);
-    requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
+  rafId = requestAnimationFrame(frame);
+
+  // ---- teardown (idempotent): releases every handle this composition root retained ---------------------
+  let cleanedUp = false;
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    cancelAnimationFrame(rafId);
+    resizeObserver.disconnect();
+    unsubSession();
+    estopBar.dispose();
+    lab.dispose();
+    session.dispose();
+  };
+  window.addEventListener('pagehide', cleanup, { once: true });
 }
 
-void main();
+main().catch((err: unknown) => {
+  const text = `Startup failed: ${err instanceof Error ? err.message : String(err)}`;
+  console.error(err);
+  const status = document.querySelector<HTMLElement>('#statusline');
+  if (status) {
+    status.textContent = text;
+    status.classList.add('error');
+  }
+});

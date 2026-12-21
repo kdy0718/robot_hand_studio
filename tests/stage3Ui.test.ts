@@ -7,7 +7,7 @@ import { AnalysisCancelledError } from '../src/analysis/graspWorkerClient';
 import type { GraspTask, GraspTaskResult } from '../src/analysis/graspTasks';
 import { ArbiterError, CommandArbiter } from '../src/protocol/arbiter';
 import { clampAngles } from '../src/core/kinematics';
-import { parseHandProfile } from '../src/core/profileSchema';
+import { cloneProfile, parseHandProfile } from '../src/core/profileSchema';
 import { PoseEngine } from '../src/core/poseEngine';
 import { MockHandTransport } from '../src/transport/mockHand';
 import { LayoutAnalysisScheduler, type AnalysisRunner } from '../src/ui/layoutAnalysis';
@@ -267,6 +267,103 @@ describe('HardwareSession facade (mock hub, single ingest, safety sequences)', (
     const modes = mockOf(s).hostLines.filter((l) => l.startsWith('MODE'));
     expect(modes).toEqual(['MODE 1 PID', 'MODE 2 PID', 'MODE 3 PID']);
   });
+
+  it('IDLE / ALL IDLE during the flush wait aborts the pending MODE PID / RAW (never sent after IDLE)', async () => {
+    let a!: HardwareSession;
+    a = mk(async () => {
+      void a.idle(1);
+    });
+    await armed(a);
+    expect(await a.enterPid(1)).toBe(false);
+    expect(mockOf(a).hostLines).not.toContain('MODE 1 PID');
+
+    let b!: HardwareSession;
+    b = mk(async () => {
+      void b.idle('ALL');
+    });
+    await armed(b);
+    expect(await b.enterRaw(2)).toBe(false);
+    expect(mockOf(b).hostLines).not.toContain('MODE 2 RAW');
+
+    let c!: HardwareSession;
+    c = mk(async () => {
+      void c.idle('ALL');
+    });
+    await armed(c);
+    expect(await c.allPid([1, 2, 3])).toBe(false);
+    expect(mockOf(c).hostLines.filter((l) => /^MODE \d PID$/.test(l))).toEqual([]);
+    expect(c.sequenceBusy).toBe(false); // the sequence slot is always released
+  });
+
+  it('blocks competing pos()/raw() and overlapping mode entries during the seed wait; aborts on stale telemetry', async () => {
+    const seen = { busy: false, pos: true, raw: true, second: true };
+    let s!: HardwareSession;
+    s = mk(async () => {
+      seen.busy = s.sequenceBusy;
+      seen.pos = await s.pos(1, 0, 90, 90);
+      seen.raw = await s.raw(1, 10, 10);
+      seen.second = await s.enterPid(2);
+    });
+    await armed(s);
+    expect(await s.enterPid(1)).toBe(true);
+    expect(seen).toEqual({ busy: true, pos: false, raw: false, second: false });
+    expect(s.sequenceBusy).toBe(false);
+    expect(mockOf(s).hostLines.filter((l) => l.startsWith('MODE'))).toEqual(['MODE 1 PID']);
+
+    const stale = mk(async () => {
+      nowMs += 5000; // telemetry ages out while the seed is flushing
+    });
+    await armed(stale);
+    expect(await stale.enterPid(1)).toBe(false);
+    expect(mockOf(stale).hostLines).not.toContain('MODE 1 PID');
+    expect(stale.sequenceBusy).toBe(false);
+  });
+
+  it('normal disconnect does not latch E-STOP; explicit emergencyStop() latches and reports ordered phases', async () => {
+    const a = mk();
+    await a.connect();
+    await a.disconnect();
+    expect(mockOf(a).hostLines).toContain('STOP');
+    expect(a.estopped).toBe(false);
+
+    const off = mk();
+    const offPhases: string[] = [];
+    off.subscribe((e) => e.type === 'estop' && offPhases.push(e.phase));
+    expect(await off.emergencyStop()).toBeNull();
+    expect(off.estopped).toBe(true);
+    expect(offPhases).toEqual(['local']);
+
+    const b = mk();
+    const phases: string[] = [];
+    b.subscribe((e) => e.type === 'estop' && phases.push(e.phase));
+    await b.connect();
+    const p1 = b.emergencyStop();
+    const p2 = b.emergencyStop(); // overlapping STOP: only the newest attempt may publish a terminal phase
+    for (let i = 0; i < 4; i++) mockOf(b).step(50);
+    await Promise.all([p1, p2]);
+    expect(b.estopped).toBe(true);
+    expect(phases.slice(0, 2)).toEqual(['pending', 'pending']);
+    const terminal = phases.slice(2);
+    expect(terminal).toHaveLength(1);
+    expect(['confirmed', 'unconfirmed']).toContain(terminal[0]);
+  });
+
+  it('configure() reports a synchronous setControlAuthority failure instead of throwing', async () => {
+    const s = mk();
+    await s.setAuthority('observe_only');
+    const spy = vi.spyOn(CommandArbiter.prototype, 'setControlAuthority').mockImplementation(() => {
+      throw new Error('authority boom');
+    });
+    try {
+      let result: string | null = null;
+      expect(() => {
+        result = s.configure('mock', [1, 2, 3]);
+      }).not.toThrow();
+      expect(result).toBe('authority boom');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe('LayoutDraftController (draft-only edits)', () => {
@@ -315,6 +412,43 @@ describe('LayoutDraftController (draft-only edits)', () => {
     // growing the limit back restores the original preset target (non-destructive)
     expect(c.setJointLimits(2, 'mcp', 0, 90).ok).toBe(true);
     expect(c.draft.presets.find((p) => p.id === 'power_grip')!.targets[2].mcp).toBe(85);
+  });
+
+  it('restores unclamped preview angles when limits shrink and widen again', () => {
+    const c = new LayoutDraftController(human());
+    expect(c.setPreviewAngle(2, 'mcp', 80).ok).toBe(true);
+    expect(c.getPreviewPose()[2].mcp).toBe(80);
+    expect(c.setJointLimits(2, 'mcp', 0, 40).ok).toBe(true);
+    expect(c.getPreviewPose()[2].mcp).toBe(40);
+    expect(c.setJointLimits(2, 'mcp', 0, 90).ok).toBe(true);
+    expect(c.getPreviewPose()[2].mcp).toBe(80); // the requested angle comes back, not the clipped one
+    c.selectPreviewPreset('power_grip');
+    expect(c.getPreviewPose()[2].mcp).toBe(85);
+    c.setJointLimits(2, 'mcp', 0, 40);
+    expect(c.getPreviewPose()[2].mcp).toBe(40);
+    c.setJointLimits(2, 'mcp', 0, 90);
+    expect(c.getPreviewPose()[2].mcp).toBe(85); // preset-derived preview is restored as well
+  });
+
+  it('loads a snapshot whose finger set differs from the current preview without throwing', () => {
+    const three = human();
+    const two = cloneProfile(three);
+    two.fingers = two.fingers.filter((f) => f.nodeId !== 3);
+    const other = cloneProfile(three);
+    other.presets = [{ id: 'only_preset', name: 'Only', targets: {} }];
+
+    const c = new LayoutDraftController(three);
+    expect(c.saveSnapshot('three').ok).toBe(true);
+    c.loadBase(two); // preview now has no entry for node 3
+    expect(Object.keys(c.getPreviewPose()).sort()).toEqual(['1', '2']);
+    const id = c.listSnapshots()[0].id;
+    expect(() => c.loadSnapshotToDraft(id)).not.toThrow();
+    expect(Object.keys(c.getPreviewPose()).sort()).toEqual(['1', '2', '3']);
+
+    c.loadBase(other);
+    expect(c.getPreviewPresetId()).toBe('only_preset');
+    expect(c.loadSnapshotToDraft(id).ok).toBe(true);
+    expect(c.draft.presets.some((p) => p.id === c.getPreviewPresetId())).toBe(true); // stale preset id replaced
   });
 
   it('updates palm dimensions and clearance with validation', () => {
@@ -482,6 +616,36 @@ describe('LayoutAnalysisScheduler (debounce, tokens, cancellation)', () => {
     expect(liveStates.at(-1)?.error).toBe('worker exploded');
   });
 
+  it('clears pending when the CURRENT request is cancelled, and surfaces an unexpected result kind', async () => {
+    const { s, live, compare, liveStates, cmpStates } = make();
+    s.scheduleLive(profile, null);
+    fire();
+    await flush();
+    live.calls[0].reject(new AnalysisCancelledError());
+    await flush();
+    expect(liveStates.at(-1)).toMatchObject({ pending: false, error: null });
+
+    s.scheduleLive(profile, null);
+    fire();
+    await flush();
+    live.calls[1].resolve({ kind: 'compare', result: [] } as unknown as GraspTaskResult);
+    await flush();
+    expect(liveStates.at(-1)?.pending).toBe(false);
+    expect(liveStates.at(-1)?.error).toMatch(/unexpected analysis result 'compare'/);
+
+    const snaps = [{ name: 'A', profile }];
+    s.runCompare(snaps);
+    compare.calls[0].reject(new AnalysisCancelledError());
+    await flush();
+    expect(cmpStates.at(-1)).toMatchObject({ pending: false, rows: null, error: null });
+
+    s.runCompare(snaps);
+    compare.calls[1].resolve(wsResult(0.5));
+    await flush();
+    expect(cmpStates.at(-1)?.pending).toBe(false);
+    expect(cmpStates.at(-1)?.error).toMatch(/unexpected analysis result 'workspace'/);
+  });
+
   it('runs the A/B compare task and ignores superseded compare results', async () => {
     const { s, compare, cmpStates } = make();
     const snaps = [{ name: 'A', profile }, { name: 'B', profile }];
@@ -532,6 +696,71 @@ describe('PoseStreamer / PoseEngine streaming rules', () => {
     st.step(100);
     expect(port.sent.length).toBe(1);
     expect(port.sent[0].startsWith('2:')).toBe(true);
+  });
+
+  it('rolls back a refused setpoint so the next live step retries it, but never replays across clear()', async () => {
+    const eng = new PoseEngine(profile);
+    const answers = [false, true];
+    const sent: string[] = [];
+    const port = {
+      isLive: () => true,
+      pos: async (id: number, a: number, b: number, c: number) => {
+        sent.push(`${id}:${a}/${b}/${c}`);
+        return answers.shift() ?? true;
+      },
+    };
+    const st = new PoseStreamer(port, eng);
+    st.seedFromTelemetry(new Map([[2, { online: true, fresh: true, sg90: 0, mcp: 0, pip: 0 }]]));
+    eng.startTarget({ 2: { sg90: 0, mcp: 60, pip: 0 } });
+    st.markTargeted([2]);
+    st.step(100);
+    expect(sent.length).toBe(1);
+    expect(st.sentCount).toBe(1); // optimistic until pos() resolves
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(st.sentCount).toBe(0); // refused: rolled back
+    st.step(0); // same pose, but the refused signature was forgotten -> retried
+    expect(sent.length).toBe(2);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(st.sentCount).toBe(1);
+
+    const eng2 = new PoseEngine(profile);
+    let resolveLate!: (ok: boolean) => void;
+    const sent2: string[] = [];
+    const port2 = {
+      isLive: () => true,
+      pos: (id: number) => {
+        sent2.push(String(id));
+        return new Promise<boolean>((r) => {
+          resolveLate = r;
+        });
+      },
+    };
+    const st2 = new PoseStreamer(port2, eng2);
+    st2.seedFromTelemetry(new Map([[2, { online: true, fresh: true, sg90: 0, mcp: 0, pip: 0 }]]));
+    eng2.startTarget({ 2: { sg90: 0, mcp: 60, pip: 0 } });
+    st2.markTargeted([2]);
+    st2.step(100);
+    st2.clear(); // safety event: the pending refusal belongs to the old generation
+    resolveLate(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    st2.step(500);
+    expect(sent2.length).toBe(1); // nothing is replayed after clear()
+  });
+
+  it('seedFromTelemetry() ignores node ids the engine does not know', () => {
+    const eng = new PoseEngine(profile);
+    const st = new PoseStreamer(mkPort(true), eng);
+    expect(() =>
+      st.seedFromTelemetry(
+        new Map([
+          [2, { online: true, fresh: true, sg90: 0, mcp: 0, pip: 0 }],
+          [99, { online: true, fresh: true, sg90: 0, mcp: 0, pip: 0 }],
+        ]),
+      ),
+    ).not.toThrow();
   });
 
   it('clear() cancels playback immediately so nothing more is streamed', () => {

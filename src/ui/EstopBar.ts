@@ -28,6 +28,8 @@ export class EstopBar {
   private readonly resumeBtn = button('Resume preview', '', 'Clear the local E-STOP latch (offline preview only)');
   private readonly strip = el('div', 'nodestrip');
   private readonly stopNote = el('span', 'stopnote');
+  private keydownHandler: ((ev: KeyboardEvent) => void) | null = null;
+  private unsubSession: (() => void) | null = null;
 
   constructor(
     container: HTMLElement,
@@ -61,16 +63,27 @@ export class EstopBar {
   private bind(): void {
     const s = this.host.session;
     // E-STOP: local halt first, then the facade. Both run synchronously inside the click / keydown.
+    // A local playback/UI exception must never prevent the hardware STOP: it is dispatched from `finally`.
     const fireEstop = (): void => {
-      this.host.onLocalEstop();
-      void s.emergencyStop();
+      let localErr: unknown = null;
+      try {
+        this.host.onLocalEstop();
+      } catch (err) {
+        localErr = err;
+      } finally {
+        void s.emergencyStop();
+      }
+      if (localErr !== null) {
+        s.reportError(`Local E-STOP handler error: ${localErr instanceof Error ? localErr.message : String(localErr)}`);
+      }
     };
     this.estop.addEventListener('click', fireEstop);
-    document.addEventListener('keydown', (ev) => {
+    this.keydownHandler = (ev: KeyboardEvent): void => {
       if (ev.key !== 'Escape' || ev.repeat) return;
       if (!shouldEscapeTriggerEstop(ev.target as HTMLElement | null)) return;
       fireEstop();
-    });
+    };
+    document.addEventListener('keydown', this.keydownHandler);
     const reconfigure = (): void => {
       const kind = this.transportSel.value as TransportKind;
       const err = s.configure(kind, this.host.getFingers().map((f) => f.nodeId), Number(this.baudSel.value));
@@ -89,23 +102,48 @@ export class EstopBar {
       void (s.arm === 'ARMED' ? s.disarmMotion() : s.armMotion());
     });
     this.resumeBtn.addEventListener('click', () => s.resumeLocal());
-    s.subscribe((e) => {
+    this.unsubSession = s.subscribe((e) => {
       if (e.type === 'estop') {
-        this.stopNote.textContent = e.confirmed ? 'last STOP: confirmed' : 'STOP sent: awaiting ACK';
-        this.stopNote.classList.toggle('error', !e.confirmed);
+        if (e.phase === 'pending') {
+          this.stopNote.textContent = 'STOP: awaiting hub ACK';
+          this.stopNote.classList.toggle('error', false);
+        } else if (e.phase === 'confirmed') {
+          this.stopNote.textContent = 'last STOP: confirmed';
+          this.stopNote.classList.toggle('error', false);
+        } else if (e.phase === 'unconfirmed') {
+          this.stopNote.textContent = `STOP NOT CONFIRMED${e.detail ? ` (${e.detail})` : ''}`;
+          this.stopNote.classList.toggle('error', true);
+        } else {
+          this.stopNote.textContent = 'E-STOP: local preview halted';
+          this.stopNote.classList.toggle('error', false);
+        }
+      } else if (e.type === 'estopCleared' && this.stopNote.textContent === 'E-STOP: local preview halted') {
+        this.stopNote.textContent = '';
       }
       this.refresh();
     });
+  }
+
+  /** Removes the document-level Escape listener and the session subscription (idempotent). */
+  dispose(): void {
+    if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler);
+    this.keydownHandler = null;
+    this.unsubSession?.();
+    this.unsubSession = null;
   }
   /** Re-renders every state-dependent element (cheap; called on every session event and node update). */
   refresh(): void {
     const s = this.host.session;
     const g = computeGates({ connected: s.connected, authority: s.authority, arm: s.arm, estopped: s.estopped });
+    // Re-sync the selectors first so a refused configure() reverts them to the session's real transport / baud.
+    this.transportSel.value = s.transportKind;
+    this.baudSel.value = String(s.baudRate);
     const d = findDescriptor(this.transportSel.value as TransportKind);
     this.estop.disabled = false; // E-STOP is never gated
     this.baudSel.hidden = !d?.supportsBaud;
-    this.transportSel.disabled = s.connected;
-    this.baudSel.disabled = s.connected;
+    this.transportSel.disabled = s.connected || s.connecting;
+    this.baudSel.disabled = s.connected || s.connecting;
+    this.connectBtn.disabled = s.connecting;
     this.connectBtn.textContent = s.connected ? 'Disconnect' : 'Connect';
     this.connState.textContent = s.connected ? 'CONNECTED' : 'DISCONNECTED';
     this.authSel.value = s.authority;
@@ -126,7 +164,7 @@ export class EstopBar {
     const now = performance.now();
     this.strip.textContent = '';
     for (const f of this.host.getFingers()) {
-      const n = this.host.session.store.get(f.nodeId);
+      const n = this.host.session.connected ? this.host.session.store.get(f.nodeId) : undefined;
       const p = nodePill(
         { id: f.nodeId, label: `F${f.nodeId}`, online: n?.online ?? false, mode: n?.mode ?? '?', flags: n?.flags ?? 0, lastTelemMs: n?.lastTelemMs ?? null },
         now,

@@ -138,16 +138,36 @@ export class ControlTable {
     const rawA = mkRaw('A');
     const rawB = mkRaw('B');
     const rawZero = button('ZERO', '', 'Send RAW 0 0');
+    /** Live RAW-mode check at submission time (never trusts the last render): connected, fresh, local, ARMED, RAW. */
+    const rawReady = (requireFresh: boolean): boolean => {
+      const n = s.connected ? s.store.get(f.nodeId) : undefined;
+      const g = computeGates({ connected: s.connected, authority: s.authority, arm: s.arm, estopped: s.estopped });
+      const online = !!n && n.online;
+      const fresh = online && isTelemFresh(n.lastTelemMs, performance.now());
+      return online && (!requireFresh || fresh) && canEditRaw(g, n.mode);
+    };
     const sendRaw = (): void => {
+      if (!rawReady(true)) {
+        s.reportError(`RAW F${f.nodeId} refused: requires live RAW mode with fresh telemetry`);
+        return;
+      }
       const a = Number(rawA.value);
       const b = Number(rawB.value);
-      if (!Number.isFinite(a) || !Number.isFinite(b)) return;
-      void s.raw(f.nodeId, a, b);
+      const filled = rawA.value.trim() !== '' && rawB.value.trim() !== '';
+      if (!filled || !Number.isFinite(a) || !Number.isFinite(b) || a < -1000 || a > 1000 || b < -1000 || b > 1000) {
+        s.reportError('RAW PWM must be two finite numbers in -1000..1000');
+        return;
+      }
+      void s.raw(f.nodeId, Math.round(a), Math.round(b));
     };
     for (const i of [rawA, rawB]) i.addEventListener('keydown', (e) => e.key === 'Enter' && sendRaw());
     rawZero.addEventListener('click', () => {
       rawA.value = '0';
       rawB.value = '0';
+      if (!rawReady(false)) {
+        s.reportError(`RAW F${f.nodeId} refused: not in live RAW mode`);
+        return;
+      }
       void s.raw(f.nodeId, 0, 0);
     });
     rawBox.append(el('span', 'pair-label', 'RAW A/B'), rawA, rawB, rawZero);
@@ -165,20 +185,24 @@ export class ControlTable {
     const previewOk = !s.connected && !g.observeOnly && !s.estopped;
     const moveOk = s.connected ? g.canMove : previewOk;
     this.allIdle.disabled = !g.canIdle;
-    this.allPid.disabled = !g.canSetMotionMode;
+    this.allPid.disabled = !g.canSetMotionMode || s.sequenceBusy;
     this.note.textContent = g.observeOnly
       ? 'OBSERVE ONLY: motion, mode and pose controls are disabled. E-STOP stays active.'
-      : !s.connected
-        ? 'Offline preview: targets drive the 3D twin only; nothing is sent.'
-        : s.arm !== 'ARMED'
-          ? 'DISARMED: press ARM MOTION to enable motion controls.'
-          : '';
+      : s.estopped
+        ? s.connected
+          ? 'E-STOP latched: press ARM MOTION when safe to resume control.'
+          : 'E-STOP latched: press Resume preview in the top bar to re-enable offline preview.'
+        : !s.connected
+          ? 'Offline preview: targets drive the 3D twin only; nothing is sent.'
+          : s.arm !== 'ARMED'
+            ? 'DISARMED: press ARM MOTION to enable motion controls.'
+            : '';
     for (const c of this.cards) {
-      const n = s.store.get(c.finger.nodeId);
+      const n = s.connected ? s.store.get(c.finger.nodeId) : undefined;
       const online = !!n && n.online;
       const fresh = online && isTelemFresh(n.lastTelemMs, nowMs);
       const mode = online ? n.mode : 'OFF';
-      const fault = online && (n.statusFlags.STALL_A || n.statusFlags.STALL_B || n.statusFlags.FAILSAFE);
+      const fault = online && (n.statusFlags.STALL_A || n.statusFlags.STALL_B || n.statusFlags.FAILSAFE || n.mode === 'FAILSAFE');
       c.state.className = `pill ${!online ? 'offline' : fault ? 'fault' : 'online'}`;
       c.state.textContent = `${mode}${online && !fresh ? ' STALE' : ''}`;
       for (const b of flagBadges(n?.flags ?? 0)) (c.badges.get(b.name) as HTMLElement).hidden = !(online && b.active);
@@ -186,10 +210,10 @@ export class ControlTable {
         ? `sg90 ${fmt(n.sg90, 1)}  mcp ${fmt(n.mcp, 1)}  pip ${fmt(n.pip, 1)} deg | pwm ${n.pwma}/${n.pwmb} | rssi ${n.rssi} per ${fmt(n.per, 1)} age ${n.age}`
         : 'no telemetry';
       c.idle.disabled = !g.canIdle;
-      c.pid.disabled = !g.canSetMotionMode || !fresh || mode === 'PID';
-      c.raw.disabled = !g.canSetMotionMode || mode === 'RAW';
+      c.pid.disabled = !g.canSetMotionMode || s.sequenceBusy || !fresh || mode === 'PID';
+      c.raw.disabled = !g.canSetMotionMode || s.sequenceBusy || mode === 'RAW';
       for (const j of JOINTS) c.pairs[j].setDisabled(!moveOk);
-      const rawOk = canEditRaw(g, online ? n.mode : undefined);
+      const rawOk = fresh && canEditRaw(g, online ? n.mode : undefined);
       for (const i of [c.rawA, c.rawB, c.rawZero]) i.disabled = !rawOk;
       c.rawBox.hidden = !(rawOk || mode === 'RAW');
       // Leaving RAW (or any disarm/E-STOP/disconnect that drops the node out of RAW) resets the PWM inputs to 0.

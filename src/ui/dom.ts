@@ -27,7 +27,7 @@ export interface NumberPair {
   root: HTMLElement;
   slider: HTMLInputElement;
   number: HTMLInputElement;
-  set(value: number): void;
+  set(value: number, force?: boolean): void;
   setBounds(min: number, max: number): void;
   setDisabled(d: boolean): void;
 }
@@ -65,10 +65,10 @@ export function numberPair(
     root,
     slider,
     number,
-    set(v) {
+    set(v, force = false) {
       const s = String(Number.isFinite(v) ? Math.round(v * 100) / 100 : 0);
-      if (document.activeElement !== number) number.value = s;
-      if (document.activeElement !== slider) slider.value = s;
+      if (force || document.activeElement !== number) number.value = s;
+      if (force || document.activeElement !== slider) slider.value = s;
     },
     setBounds(lo, hi) {
       for (const i of [slider, number]) {
@@ -91,7 +91,7 @@ export function downloadText(filename: string, text: string, mime = 'application
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function fmt(n: number, digits: number): string {
