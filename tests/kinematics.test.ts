@@ -66,21 +66,21 @@ describe('profile JSON validation', () => {
     const p = loadProfileFile('3f_human');
     expect(p.id).toBe('3f_human');
     expect(p.handType).toBe('asymmetric_human');
-    expect(p.moduleClearanceMm).toBe(30);
+    expect(p.moduleClearanceMm).toBe(22);
     expect(p.wrist.dof).toBe(0);
     expect(p.fingers.map((f) => f.nodeId)).toEqual([1, 2, 3]);
     expect(p.fingers[0].role).toBe('thumb');
     expect(p.fingers[1].role).toBe('finger');
     expect(p.presets.map((x) => x.id)).toEqual(['open', 'pinch', 'tripod', 'power_grip']);
     for (const f of p.fingers) {
-      expect(f.joints.dip.coupling).toEqual({ type: 'four_bar', aMm: 32, r3Mm: 7, r4Mm: 7, q3ZeroDeg: 70, q4ZeroDeg: 30 });
+      expect(f.joints.dip.coupling).toEqual({ type: 'four_bar', aMm: 26, r3Mm: 7, r4Mm: 7, q3ZeroDeg: 70, q4ZeroDeg: 30 });
     }
   });
 
   it('accepts the built-in 3f_sym120 profile on a 42 mm palm radius at 0/120/240 deg', () => {
     const p = loadProfileFile('3f_sym120');
     expect(p.handType).toBe('symmetric_120');
-    expect(p.moduleClearanceMm).toBe(30);
+    expect(p.moduleClearanceMm).toBe(22);
     expect(p.fingers.some((f) => f.role === 'thumb')).toBe(false);
     expect(p.presets.map((x) => x.id)).toEqual(['open', 'concentric_grip', 'parallel_pinch']);
     p.fingers.forEach((f, i) => {
@@ -157,28 +157,29 @@ describe('forward kinematics', () => {
     const p = loadProfileFile('3f_human');
     const index = computeHandFK(p, undefined).fingers.get(2)!;
     expect(index.dipDeg).toBeCloseTo(0, 6);
-    expect(index.pointsMm.base).toEqual([0, -16, 60]);
-    expect(index.pointsMm.mcp[2]).toBeCloseTo(68, 6);
-    expect(index.pointsMm.pip[2]).toBeCloseTo(108, 6);
-    expect(index.pointsMm.dip[2]).toBeCloseTo(134, 6);
-    expect(index.pointsMm.tip[0]).toBeCloseTo(0, 6);
-    expect(index.pointsMm.tip[1]).toBeCloseTo(-16, 6);
-    expect(index.pointsMm.tip[2]).toBeCloseTo(154, 6);
+    expect(index.pointsMm.base).toEqual([32.5, 0, 75]);
+    expect(index.pointsMm.mcp[2]).toBeCloseTo(75 + 44.5424, 6);
+    expect(index.pointsMm.pip[2]).toBeCloseTo(75 + 44.5424 + 44, 6);
+    expect(index.pointsMm.dip[2]).toBeCloseTo(75 + 44.5424 + 44 + 26, 6);
+    expect(index.pointsMm.tip[0]).toBeCloseTo(32.5, 6);
+    expect(index.pointsMm.tip[1]).toBeCloseTo(0, 6);
+    expect(index.pointsMm.tip[2]).toBeCloseTo(75 + 44.5424 + 44 + 26 + 23.1457, 6);
   });
 
-  it('flexes toward +X for a pitch about local Y', () => {
+  it('flexes toward -Y (palmar) for a pitch about local X', () => {
     const p = loadProfileFile('3f_human');
     const index = p.fingers.find((f) => f.nodeId === 2)!;
     const fk = computeFingerFK(index, { sg90: 0, mcp: 90, pip: 0 });
-    expect(fk.pointsMm.pip[0]).toBeCloseTo(40, 6);
-    expect(fk.pointsMm.pip[2]).toBeCloseTo(68, 6);
+    expect(fk.pointsMm.pip[0]).toBeCloseTo(32.5, 6);
+    expect(fk.pointsMm.pip[1]).toBeCloseTo(-44, 6);
+    expect(fk.pointsMm.pip[2]).toBeCloseTo(75 + 44.5424, 6);
   });
 
   it('matches an independent World->Wrist->Palm->Base->SG90->MCP->PIP->DIP->Tip composition', () => {
     const angleSets = [
       { sg90: 0, mcp: 0, pip: 0 },
       { sg90: 10, mcp: 40, pip: 50 },
-      { sg90: -8, mcp: 95, pip: 110 },
+      { sg90: -8, mcp: 88, pip: 110 }, // mcp stays inside the 0..90 deg CAD range (the manual chain does not clamp)
     ];
     for (const name of ['3f_human', '3f_sym120'] as const) {
       const p = cloneProfile(loadProfileFile(name));
@@ -199,7 +200,7 @@ describe('forward kinematics', () => {
     p.wrist.offsetMm = [10, 20, 30];
     p.wrist.rpyDeg = [0, 0, 90];
     const fk = computeHandFK(p, undefined);
-    const expected = new Vector3(0, -16, 60).applyMatrix4(
+    const expected = new Vector3(32.5, 0, 75).applyMatrix4(
       new Matrix4().makeTranslation(10, 20, 30).multiply(new Matrix4().makeRotationZ(Math.PI / 2)),
     );
     const base = fk.fingers.get(2)!.pointsMm.base;
@@ -232,10 +233,10 @@ describe('forward kinematics', () => {
 
   it('clamps joint inputs and neutralises non-finite values', () => {
     const index = loadProfileFile('3f_human').fingers.find((f) => f.nodeId === 2)!;
-    expect(clampAngles(index, { sg90: 99, mcp: 200, pip: -5 })).toEqual({ sg90: 20, mcp: 115, pip: 0 });
+    expect(clampAngles(index, { sg90: 99, mcp: 200, pip: -5 })).toEqual({ sg90: 25, mcp: 90, pip: 0 });
     expect(clampAngles(index, { sg90: NaN, mcp: Infinity, pip: undefined })).toEqual({ sg90: 0, mcp: 0, pip: 0 });
     const fk = computeFingerFK(index, { sg90: 0, mcp: 500, pip: 500 });
-    expect(fk.anglesDeg).toEqual({ sg90: 0, mcp: 115, pip: 115 });
+    expect(fk.anglesDeg).toEqual({ sg90: 0, mcp: 90, pip: 115 });
     expect(fk.pointsMm.tip.every(Number.isFinite)).toBe(true);
   });
 
@@ -257,8 +258,9 @@ describe('forward kinematics', () => {
     const p = parseHandProfile(JSON.parse(JSON.stringify(five)));
     const fk = computeHandFK(p, { 4: { sg90: 0, mcp: 90, pip: 0 } });
     expect([...fk.fingers.keys()]).toEqual([1, 2, 3, 4, 5]);
-    expect(fk.fingers.get(4)!.pointsMm.pip[0]).toBeCloseTo(40, 6);
-    expect(fk.fingers.get(5)!.pointsMm.tip[2]).toBeCloseTo(154, 6);
+    expect(fk.fingers.get(4)!.pointsMm.pip[1]).toBeCloseTo(20 - 44, 6); // base y = -40 + 3 * 20; flexes toward -Y
+    expect(fk.fingers.get(4)!.pointsMm.pip[2]).toBeCloseTo(60 + 44.5424, 6);
+    expect(fk.fingers.get(5)!.pointsMm.tip[2]).toBeCloseTo(60 + 44.5424 + 44 + 26 + 23.1457, 6);
     expect(fk.fingers.get(1)!.pointsMm.base[1]).toBeCloseTo(-40, 6);
     expect(fk.fingers.get(5)!.pointsMm.base[1]).toBeCloseTo(40, 6);
 
@@ -376,7 +378,7 @@ describe('remediation: validation hardening', () => {
     mcp.fingers[1].joints.mcp.minDeg = 10; // the 'open' preset sets node 2 mcp = 0
     expect(() => parseHandProfile(mcp)).toThrow(/outside the finger mcp range/);
     const pip = raw('3f_human');
-    pip.fingers[1].joints.pip.maxDeg = 30; // the 'pinch' preset sets node 2 pip = 40
+    pip.fingers[1].joints.pip.maxDeg = 20; // the 'pinch' preset sets node 2 pip = 27
     expect(() => parseHandProfile(pip)).toThrow(/outside the finger pip range/);
     expect(parseHandProfile(raw('3f_human')).presets).toHaveLength(4);
   });

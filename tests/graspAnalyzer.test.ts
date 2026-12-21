@@ -24,35 +24,35 @@ function moveFinger(p: HandProfile, nodeId: number, offsetMm: Vec3): HandProfile
 
 describe('checkModuleInterference', () => {
   it('flags pairs closer than moduleClearanceMm with exact distance and deficit', () => {
-    const draft = moveFinger(loadProfileFile('3f_human'), 3, [0, -16 + 20, 60]); // 20 mm from finger 2
+    const draft = moveFinger(loadProfileFile('3f_human'), 3, [32.5 - 20, 0, 75]); // 20 mm from finger 2
     const r = checkModuleInterference(draft);
-    expect(r.clearanceMm).toBe(30);
+    expect(r.clearanceMm).toBe(22);
     expect(r.count).toBe(1);
     expect(r.pairs[0].nodeA).toBe(2);
     expect(r.pairs[0].nodeB).toBe(3);
     expect(r.pairs[0].distanceMm).toBeCloseTo(20, 9);
-    expect(r.pairs[0].clearanceMm).toBe(30);
-    expect(r.pairs[0].deficitMm).toBeCloseTo(10, 9);
+    expect(r.pairs[0].clearanceMm).toBe(22);
+    expect(r.pairs[0].deficitMm).toBeCloseTo(2, 9);
     expect(r.minDistanceMm).toBeCloseTo(20, 9);
   });
 
   it('treats exactly the clearance (and anything above) as clear', () => {
     const base = loadProfileFile('3f_human');
-    expect(checkModuleInterference(moveFinger(base, 3, [0, -16 + 30, 60])).count).toBe(0);
-    expect(checkModuleInterference(moveFinger(base, 3, [0, -16 + 29.999, 60])).count).toBe(1);
-    expect(checkModuleInterference(moveFinger(base, 3, [0, -16 + 45, 60])).count).toBe(0);
+    expect(checkModuleInterference(moveFinger(base, 3, [32.5 - 22, 0, 75])).count).toBe(0);
+    expect(checkModuleInterference(moveFinger(base, 3, [32.5 - 21.999, 0, 75])).count).toBe(1);
+    expect(checkModuleInterference(moveFinger(base, 3, [32.5 - 45, 0, 75])).count).toBe(0);
   });
 
   it('uses 3D Euclidean distance and honours a custom clearance', () => {
     const base = cloneProfile(loadProfileFile('3f_human'));
     base.moduleClearanceMm = 40;
-    const r = checkModuleInterference(moveFinger(base, 3, [30, -16, 60 + 20])); // sqrt(30^2 + 20^2) = 36.06
+    const r = checkModuleInterference(moveFinger(base, 3, [32.5 + 30, 0, 75 + 20])); // sqrt(30^2 + 20^2) = 36.06
     const pair = r.pairs.find((p) => p.nodeA === 2 && p.nodeB === 3)!;
     expect(pair.distanceMm).toBeCloseTo(Math.hypot(30, 20), 9);
     expect(pair.deficitMm).toBeCloseTo(40 - Math.hypot(30, 20), 9);
   });
 
-  it('reports the built-in profiles as clear at the default 30 mm', () => {
+  it('reports the built-in profiles as clear at the 22 mm CAD module clearance', () => {
     expect(checkModuleInterference(loadProfileFile('3f_human')).count).toBe(0);
     const sym = checkModuleInterference(loadProfileFile('3f_sym120'));
     expect(sym.count).toBe(0);
@@ -82,10 +82,10 @@ describe('analyzeWorkspaceAndOpposability', () => {
     expect(r.mode).toBe('thumb');
     expect(r.referenceNodeId).toBe(1);
     expect(r.referenceLengthMm).toBe(fingerTotalLengthMm(p.fingers[0]));
-    expect(r.referenceLengthMm).toBe(76);
+    expect(r.referenceLengthMm).toBe(93.1457);
     expect(r.opposabilityJ).toBeGreaterThan(0);
     const v = r.pairOverlaps.filter((o) => o.nodeA === 1 || o.nodeB === 1).reduce((s, o) => s + o.volumeMm3, 0);
-    expect(r.opposabilityJ).toBeCloseTo(v / 76 ** 3, 12);
+    expect(r.opposabilityJ).toBeCloseTo(v / 93.1457 ** 3, 12);
     expect(r.totalOverlapCm3).toBeGreaterThan(0);
     expect(r.totalOverlapMm3).toBeCloseTo(r.totalOverlapCm3 * 1000, 9);
     expect(r.overlapVoxelsMm.length).toBeGreaterThan(0);
@@ -110,10 +110,10 @@ describe('analyzeWorkspaceAndOpposability', () => {
     const r = analyzeWorkspaceAndOpposability(loadProfileFile('3f_sym120'), { voxelSizeMm: 6, ...FAST });
     expect(r.mode).toBe('symmetric');
     expect(r.referenceNodeId).toBe(1);
-    expect(r.referenceLengthMm).toBe(90);
+    expect(r.referenceLengthMm).toBe(93.1457);
     expect(r.pairOverlaps).toHaveLength(3);
     const sum = r.pairOverlaps.reduce((s, o) => s + o.volumeMm3, 0);
-    expect(r.opposabilityJ).toBeCloseTo(sum / 90 ** 3, 12);
+    expect(r.opposabilityJ).toBeCloseTo(sum / 93.1457 ** 3, 12);
     expect(r.opposabilityJ).toBeGreaterThan(0);
   });
 
@@ -137,6 +137,8 @@ describe('analyzeWorkspaceAndOpposability', () => {
 });
 
 const GRASP = { steps: { sg90: 5, mcp: 24, pip: 24 } };
+/** A point in front of the palm (palmar side is -Y) that all three CAD-layout 3f_human fingers can reach. */
+const SPHERE_CENTER: Vec3 = [12, -90, 112];
 
 describe('objectSignedDistance', () => {
   it('is exact for sphere, cylinder (each axis) and prism', () => {
@@ -179,7 +181,7 @@ describe('evaluateTestObjectGrasp', () => {
   }
 
   it('grasps a sphere with all three fingers', () => {
-    const obj: TestObject = { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 };
+    const obj: TestObject = { kind: 'sphere', centerMm: SPHERE_CENTER, radiusMm: 22 };
     const r = evaluateTestObjectGrasp(human(), obj, GRASP);
     expectValidContacts(human(), obj, r);
     expect(r.contactCount).toBe(3);
@@ -189,7 +191,7 @@ describe('evaluateTestObjectGrasp', () => {
   });
 
   it('grasps a cylinder (axis z) with all three fingers and a contact polygon', () => {
-    const obj: TestObject = { kind: 'cylinder', centerMm: [30, 0, 85], radiusMm: 22, heightMm: 60, axis: 'z' };
+    const obj: TestObject = { kind: 'cylinder', centerMm: [36, -42, 136], radiusMm: 22, heightMm: 60, axis: 'z' };
     const r = evaluateTestObjectGrasp(human(), obj, GRASP);
     expectValidContacts(human(), obj, r);
     expect(r.contactCount).toBe(3);
@@ -200,7 +202,7 @@ describe('evaluateTestObjectGrasp', () => {
   });
 
   it('grasps a prism with all three fingers', () => {
-    const obj: TestObject = { kind: 'prism', centerMm: [40, 0, 85], sizeMm: [44, 60, 44] };
+    const obj: TestObject = { kind: 'prism', centerMm: [12, -66, 100], sizeMm: [44, 60, 44] };
     const r = evaluateTestObjectGrasp(human(), obj, GRASP);
     expectValidContacts(human(), obj, r);
     expect(r.contactCount).toBe(3);
@@ -225,15 +227,16 @@ describe('evaluateTestObjectGrasp', () => {
   });
 
   it('scores a partial grasp lower than a full grasp and withholds area below 3 contacts', () => {
-    const full = evaluateTestObjectGrasp(human(), { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 }, GRASP);
-    const partial = evaluateTestObjectGrasp(human(), { kind: 'cylinder', centerMm: [30, 0, 85], radiusMm: 22, heightMm: 60, axis: 'x' }, GRASP);
+    const full = evaluateTestObjectGrasp(human(), { kind: 'sphere', centerMm: SPHERE_CENTER, radiusMm: 22 }, GRASP);
+    // Offset along the palm normal so only one finger reaches the cylinder in the CAD layout.
+    const partial = evaluateTestObjectGrasp(human(), { kind: 'cylinder', centerMm: [30, -30, 112], radiusMm: 22, heightMm: 60, axis: 'y' }, GRASP);
     expect(partial.contactCount).toBeLessThan(3);
     expect(partial.graspPolygonAreaMm2).toBeNull();
     expect(partial.graspScore).toBeLessThan(full.graspScore);
   });
 
   it('is deterministic and validates the test object', () => {
-    const obj: TestObject = { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 };
+    const obj: TestObject = { kind: 'sphere', centerMm: SPHERE_CENTER, radiusMm: 22 };
     expect(evaluateTestObjectGrasp(human(), obj, GRASP)).toEqual(evaluateTestObjectGrasp(human(), obj, GRASP));
     expect(() => evaluateTestObjectGrasp(human(), { kind: 'sphere', centerMm: [0, 0, 0], radiusMm: 0 })).toThrow(/radiusMm/);
     expect(() => evaluateTestObjectGrasp(human(), { kind: 'sphere', centerMm: [NaN, 0, 0], radiusMm: 5 })).toThrow(/finite/);
@@ -247,8 +250,8 @@ describe('evaluateTestObjectGrasp', () => {
 describe('compareLayoutSnapshots', () => {
   it('produces structured A/B rows', () => {
     const a = loadProfileFile('3f_human');
-    const b = moveFinger(a, 3, [0, -16 + 20, 60]); // interferes with finger 2
-    const obj: TestObject = { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 };
+    const b = moveFinger(a, 3, [32.5 - 20, 0, 75]); // interferes with finger 2
+    const obj: TestObject = { kind: 'sphere', centerMm: SPHERE_CENTER, radiusMm: 22 };
     const rows = compareLayoutSnapshots(
       [
         { name: 'A baseline', profile: a, testObject: obj },
@@ -398,7 +401,7 @@ describe('remediation: workspace voxels, sampling and validation', () => {
 
   it('throws on invalid or over-budget steps for workspace, grasp and compare', () => {
     const p = loadProfileFile('3f_human');
-    const obj: TestObject = { kind: 'sphere', centerMm: [30, 0, 85], radiusMm: 22 };
+    const obj: TestObject = { kind: 'sphere', centerMm: SPHERE_CENTER, radiusMm: 22 };
     for (const bad of [NaN, Infinity, -Infinity, 0, -1, 2.5, 201]) {
       expect(() => analyzeWorkspaceAndOpposability(p, { steps: { mcp: bad } })).toThrow(/steps\.mcp/);
       expect(() => evaluateTestObjectGrasp(p, obj, { steps: { pip: bad } })).toThrow(/steps\.pip/);
@@ -431,8 +434,8 @@ describe('remediation: workspace voxels, sampling and validation', () => {
 
   it('rejects a capsule that penetrates a small object between the legacy sample points', () => {
     // Pin finger 2 to one straight pose (joint ranges collapse to 0). Its middle link is the segment
-    // (0,-16,108)->(0,-16,134), 26 mm long, capsule radius 4.5. The legacy check sampled 6 points, 5.2 mm apart
-    // (z = 108, 113.2, 118.4, ...). A 1 mm sphere midway between two samples, 5.2 mm off the axis, overlaps the
+    // (32.5,0,163.5424)->(32.5,0,189.5424), 26 mm long, capsule radius 4.5. The legacy check sampled 6 points, 5.2 mm apart
+    // (z0 = 163.5424, +5.2, +10.4, ...). A 1 mm sphere midway between two samples, 5.2 mm off the axis, overlaps the
     // capsule (5.2 < 4.5 + 1) while both neighbouring samples are clear (sqrt(5.2^2 + 2.6^2) = 5.81 > 5.5).
     const p = cloneProfile(loadProfileFile('3f_human'));
     p.fingers = p.fingers.filter((f) => f.nodeId === 2);
@@ -445,18 +448,18 @@ describe('remediation: workspace voxels, sampling and validation', () => {
     f.joints.pip.minDeg = 0;
     f.joints.pip.maxDeg = 1e-6;
     const one = { steps: { sg90: 1, mcp: 1, pip: 1 } };
-    const hit: TestObject = { kind: 'sphere', centerMm: [5.2, -16, 115.8], radiusMm: 1 };
+    const hit: TestObject = { kind: 'sphere', centerMm: [32.5 + 5.2, 0, 163.5424 + 7.8], radiusMm: 1 };
     // Premise: every legacy sample point on the middle link has a positive gap to the sphere.
     for (let i = 0; i <= 5; i++) {
-      const z = 108 + (26 * i) / 5;
-      expect(objectSignedDistance(hit, [0, -16, z]) - 4.5).toBeGreaterThan(0);
+      const z = 163.5424 + (26 * i) / 5;
+      expect(objectSignedDistance(hit, [32.5, 0, z]) - 4.5).toBeGreaterThan(0);
     }
     const rHit = evaluateTestObjectGrasp(p, hit, one);
     expect(rHit.fingers[0].gapMm).toBeNull(); // the only reachable pose penetrates, so there is no valid contact
     expect(rHit.fingers[0].inContact).toBe(false);
     expect(rHit.contactCount).toBe(0);
     // Control: the same sphere moved 7.4 mm off the axis is clear, so the null above is not a broken search.
-    const clear: TestObject = { kind: 'sphere', centerMm: [7.4, -16, 115.8], radiusMm: 1 };
+    const clear: TestObject = { kind: 'sphere', centerMm: [32.5 + 7.4, 0, 163.5424 + 7.8], radiusMm: 1 };
     const rClear = evaluateTestObjectGrasp(p, clear, one);
     expect(rClear.fingers[0].gapMm).toBeCloseTo(7.4 - 1 - 4.5, 3);
     expect(rClear.fingers[0].inContact).toBe(true);

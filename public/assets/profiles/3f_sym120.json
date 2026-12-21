@@ -4,7 +4,7 @@
   "id": "3f_sym120",
   "name": "3-Finger 120-degree Symmetric Gripper",
   "handType": "symmetric_120",
-  "moduleClearanceMm": 30,
+  "moduleClearanceMm": 22,
   "wrist": { "offsetMm": [0, 0, 0], "rpyDeg": [0, 0, 0], "dof": 0 },
   "palm": {
     "mesh": "meshes/3f_sym120/palm.stl",
@@ -16,16 +16,16 @@
       "nodeId": 1,
       "label": "Finger 1 (0 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [42, 0, 30], "rpyDeg": [0, 0, 180] },
+      "basePose": { "offsetMm": [42, 0, 30], "rpyDeg": [0, 0, -90] },
       "joints": {
-        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
-        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
+        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
         "dip": {
-          "axis": "y",
+          "axis": "x",
           "sign": 1,
-          "lengthMm": 22,
-          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "lengthMm": 23.1457,
+          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
         }
       }
     },
@@ -33,16 +33,16 @@
       "nodeId": 2,
       "label": "Finger 2 (120 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [-21, 36.373067, 30], "rpyDeg": [0, 0, -60] },
+      "basePose": { "offsetMm": [-21, 36.373067, 30], "rpyDeg": [0, 0, 30] },
       "joints": {
-        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
-        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
+        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
         "dip": {
-          "axis": "y",
+          "axis": "x",
           "sign": 1,
-          "lengthMm": 22,
-          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "lengthMm": 23.1457,
+          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
         }
       }
     },
@@ -50,16 +50,16 @@
       "nodeId": 3,
       "label": "Finger 3 (240 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [-21, -36.373067, 30], "rpyDeg": [0, 0, 60] },
+      "basePose": { "offsetMm": [-21, -36.373067, 30], "rpyDeg": [0, 0, 150] },
       "joints": {
-        "sg90": { "axis": "x", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "offsetFromPrevMm": [0, 0, 8], "lengthMm": 40 },
-        "pip": { "axis": "y", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 28 },
+        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
+        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
+        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
         "dip": {
-          "axis": "y",
+          "axis": "x",
           "sign": 1,
-          "lengthMm": 22,
-          "coupling": { "type": "four_bar", "aMm": 32, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "lengthMm": 23.1457,
+          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
         }
       }
     }

@@ -143,7 +143,7 @@ describe('PoseEngine', () => {
   it('lists and resolves profile presets', () => {
     const e = engine();
     expect(e.listPresets().map((p) => p.id)).toEqual(['open', 'pinch', 'tripod', 'power_grip']);
-    expect(e.getPreset('pinch')![1]).toEqual({ sg90: 40, mcp: 35, pip: 30 });
+    expect(e.getPreset('pinch')![1]).toEqual({ sg90: 71, mcp: 71, pip: 0 });
     expect(e.getPreset('nope')).toBeUndefined();
     expect(e.startPreset('nope')).toBe(false);
   });
@@ -181,11 +181,11 @@ describe('PoseEngine', () => {
   it('clamps targets: mcp/pip to 0..115, sg90 to the profile range, non-finite to 0', () => {
     const e = engine();
     e.setCurrent({ 2: { sg90: 999, mcp: 500, pip: -40 }, 3: { sg90: NaN, mcp: Infinity, pip: 20 } });
-    expect(e.getCurrent()[2]).toEqual({ sg90: 20, mcp: 115, pip: 0 });
+    expect(e.getCurrent()[2]).toEqual({ sg90: 25, mcp: 90, pip: 0 });
     expect(e.getCurrent()[3]).toEqual({ sg90: 0, mcp: 0, pip: 20 });
     e.startTarget({ 2: { sg90: 0, mcp: 300, pip: 300 } });
     for (let i = 0; i < 400; i++) e.step(20);
-    expect(e.getCurrent()[2]).toEqual({ sg90: 0, mcp: 115, pip: 115 });
+    expect(e.getCurrent()[2]).toEqual({ sg90: 0, mcp: 90, pip: 115 });
   });
 
   it('abort() halts immediately, clears the trajectory and holds the pose', () => {
@@ -221,7 +221,7 @@ describe('PoseEngine', () => {
     const pose: PoseTargets = {
       1: { sg90: 12.5, mcp: 33.25, pip: 44 },
       2: { sg90: -5, mcp: 60, pip: 70 },
-      3: { sg90: 0, mcp: 115, pip: 0 },
+      3: { sg90: 0, mcp: 90, pip: 0 },
     };
     const text = e.exportPoseJson('my pose', pose);
     expect(JSON.parse(text).format).toBe('robot_hand_studio.pose');
@@ -237,7 +237,7 @@ describe('PoseEngine', () => {
     const e = engine();
     const doc = (targets: unknown, extra: Record<string, unknown> = {}) =>
       JSON.stringify({ format: 'robot_hand_studio.pose', version: 1, name: 'x', targets, ...extra });
-    expect(e.importPoseJson(doc({ 2: { sg90: 0, mcp: 400, pip: -9 } })).targets[2]).toEqual({ sg90: 0, mcp: 115, pip: 0 });
+    expect(e.importPoseJson(doc({ 2: { sg90: 0, mcp: 400, pip: -9 } })).targets[2]).toEqual({ sg90: 0, mcp: 90, pip: 0 });
     expect(() => e.importPoseJson('{bad')).toThrow(PoseValidationError);
     expect(() => e.importPoseJson('[]')).toThrow(/object/);
     expect(() => e.importPoseJson(doc({}, { format: 'other' }))).toThrow(/format/);
