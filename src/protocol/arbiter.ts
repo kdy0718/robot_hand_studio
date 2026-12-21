@@ -184,6 +184,19 @@ interface PendingModeWrite {
   wireStarted: boolean;
 }
 
+/** A local-only, non-motion write (e.g. `TELEM OFF`) that may still be queued in the transport (non-mock only). */
+interface PendingLocalWrite {
+  abort: AbortController;
+  wireStarted: boolean;
+}
+
+/** A STOP reply the host may still receive after its waiter timed out; `inFlight` while the STOP write is unsettled. */
+interface StaleStop {
+  id: NodeId;
+  at: number;
+  inFlight: boolean;
+}
+
 interface PendingCal {
   id: NodeId;
   cmd: CalCmd;
@@ -273,7 +286,7 @@ export class CommandArbiter {
   private readonly onlineNodes = new Set<NodeId>();
   private readonly slots = new Map<NodeId, NodeSlot>();
   private stale: Array<{ id: NodeId; cmd: TuneCmd; at: number; mode: StaleMode }> = [];
-  private staleStops: Array<{ id: NodeId; at: number }> = [];
+  private staleStops: StaleStop[] = [];
   private staleCals: StaleCal[] = [];
   private resetting = false;
   private stateGen = 0;
@@ -297,6 +310,7 @@ export class CommandArbiter {
   private readonly authorityCbs = new Set<(a: ControlAuthority) => void>();
   private readonly posFlushMs: number;
   private readonly modeWrites = new Set<PendingModeWrite>();
+  private readonly localWrites = new Set<PendingLocalWrite>();
   /** Authority transitions committed but not yet delivered to subscribers (strict FIFO commit order). */
   private readonly pendingAuthorityEvents: ControlAuthority[] = [];
   private notifyingAuthority = false;
@@ -395,8 +409,9 @@ export class CommandArbiter {
     this.stopJog().catch((e) => {
       if (this.transport.isConnected()) this.report(e);
     });
-    const armChanged = this.setArm('DISARMED', false); // clears buffered POS/RAW and aborts unsent motion frames
-    this.abortUnwrittenModes('ALL'); // MODE PID|RAW frames still queued in the transport must not reach the wire
+    // Clears buffered POS/RAW and aborts unsent motion frames and unsent MODE PID|RAW writes.
+    const armChanged = this.setArm('DISARMED', false);
+    this.abortUnwrittenLocalWrites(); // e.g. a queued TELEM OFF must not reach the wire after the handoff
     // Purge every tune that has not been written yet BEFORE cancelling the SGZERO -> SAVE sequence: cancelling frees the
     // slot, and nothing queued behind it may be transmitted after the authority change (pumpSlot also refuses to run).
     for (const slot of this.slots.values()) {
@@ -418,6 +433,32 @@ export class CommandArbiter {
       if (!mw.wireStarted && (target === 'ALL' || mw.target === 'ALL' || mw.target === target)) {
         mw.abort.abort();
         this.modeWrites.delete(mw);
+      }
+    }
+  }
+
+  /** Tracks a local-only non-motion write so an authority switch can abort it while it is still queued in the transport. */
+  private sendLocalOnlyLine(line: string): Promise<void> {
+    if (this.transport.kind === 'mock') return this.transport.sendLine(line); // a mock hub sees the line synchronously
+    const lw: PendingLocalWrite = { abort: new AbortController(), wireStarted: false };
+    this.localWrites.add(lw);
+    return this.transport
+      .sendLine(line, {
+        signal: lw.abort.signal,
+        onWriteStart: () => {
+          lw.wireStarted = true;
+        },
+      })
+      .finally(() => {
+        this.localWrites.delete(lw);
+      });
+  }
+
+  private abortUnwrittenLocalWrites(): void {
+    for (const lw of [...this.localWrites]) {
+      if (!lw.wireStarted) {
+        lw.abort.abort();
+        this.localWrites.delete(lw);
       }
     }
   }
@@ -469,6 +510,7 @@ export class CommandArbiter {
       this.p2Timer = null;
       this.p2.clear();
       this.abortMotion('ALL'); // unsent POS/RAW frames must not reach the wire after disarm
+      this.abortUnwrittenModes('ALL'); // ...nor a still-queued MODE PID|RAW (disarm, E-STOP, observe_only, reset)
     }
     if (this.arm === s) return false;
     this.arm = s;
@@ -520,7 +562,8 @@ export class CommandArbiter {
     // Connect and disconnect both land in DISARMED with nothing replayed.
     this.resetAll();
     if (connected) {
-      this.transport.sendLine('TELEM ALL').catch((e) => this.report(e));
+      // A subscriber that ran earlier may already have disconnected: never write telemetry to a closed session.
+      if (this.transport.isConnected()) this.transport.sendLine('TELEM ALL').catch((e) => this.report(e));
     } else {
       this.store?.markAllOffline();
     }
@@ -534,9 +577,10 @@ export class CommandArbiter {
     let armChanged = false;
     try {
       this.stopJogLocal();
-      armChanged = this.setArm('DISARMED', false);
-      this.abortUnwrittenModes('ALL');
+      armChanged = this.setArm('DISARMED', false); // also aborts unwritten MODE PID|RAW writes
       this.modeWrites.clear();
+      this.abortUnwrittenLocalWrites();
+      this.localWrites.clear();
       const sg = this.sg;
       if (sg) this.endSg(sg, 'CANCELLED');
       this.purgeTunes('ALL', 'DISCONNECTED', false);
@@ -662,6 +706,8 @@ export class CommandArbiter {
     p.timer = null;
     // A locally-resolved tune that is still queued in the transport must never reach the wire later.
     if (source === 'host') p.abort.abort();
+    // The next queued tune is pumped only AFTER the sequence state and the caller's promise are settled (see below).
+    let shouldPump = false;
     const slot = this.slots.get(p.id);
     if (slot) {
       if (slot.inFlight === p) {
@@ -681,7 +727,7 @@ export class CommandArbiter {
               }, drainMs),
             };
           } else {
-            this.pumpSlot(p.id);
+            shouldPump = true;
           }
         }
       } else {
@@ -701,6 +747,9 @@ export class CommandArbiter {
     // Record the SGZERO -> SAVE stage result NOW (still before NodeStore subscribers run), not in a later microtask.
     if (this.sg && this.sg.current === p) this.syncSgOnTuneFinish(this.sg, p.cmd, outcome);
     p.resolve(outcome);
+    // pumpSlot() may write synchronously and a synchronous reply may re-enter (e.g. an authority switch): by now the
+    // finished stage is already recorded, so the re-entrant cancel sees the correct sequence state.
+    if (shouldPump) this.pumpSlot(p.id);
   }
 
   /**
@@ -746,7 +795,8 @@ export class CommandArbiter {
       // Once the node has answered a STOP, only a late TIMEOUT of the purged tune can still arrive.
       for (const s of this.stale) if (s.id === t.id && s.mode === 'until_stop') s.mode = 'timeout_only';
       const now = Date.now();
-      this.staleStops = this.staleStops.filter((s) => now - s.at <= TIMING.STALE_TTL_MS);
+      // An entry whose STOP write is still unsettled cannot have expired: its reply may only arrive after the write ends.
+      this.staleStops = this.staleStops.filter((s) => s.inFlight || now - s.at <= TIMING.STALE_TTL_MS);
       const si = this.staleStops.findIndex((s) => s.id === t.id);
       if (si >= 0) {
         this.staleStops.splice(si, 1); // reply to a STOP that already timed out on the host
@@ -805,20 +855,36 @@ export class CommandArbiter {
         resolve,
       };
       this.stops.push(w);
-      w.timer = setTimeout(() => {
-        // Replies to this STOP may still arrive later; remember them so they are not given to a newer STOP.
+      const sGen = this.stateGen;
+      let writeSettled = this.transport.kind === 'mock';
+      const ownedStale: StaleStop[] = [];
+      let quarantined = false;
+      // Replies to this STOP may still arrive after its waiter is gone; remember them so they are not given to a newer
+      // STOP. Only a STOP that really reached the wire owes replies, so a still-queued one registers when it starts.
+      const quarantineUnanswered = (): void => {
+        if (quarantined || this.stateGen !== sGen) return;
+        quarantined = true;
         const now = Date.now();
-        for (const id of w.expected) if (!w.replies.has(id)) this.staleStops.push({ id, at: now });
+        const ids = w.target === 'ALL' ? new Set<NodeId>([...w.expected, ...this.onlineNodes]) : w.expected;
+        for (const id of ids) {
+          if (w.replies.has(id)) continue;
+          const entry: StaleStop = { id, at: now, inFlight: !writeSettled };
+          ownedStale.push(entry);
+          this.staleStops.push(entry);
+        }
+      };
+      w.timer = setTimeout(() => {
+        if (w.wireStarted) quarantineUnanswered();
         this.settleStop(w, 'TIMEOUT');
       }, TIMING.STOP_HOST_TIMEOUT_MS);
       // Track the STOP write itself: while it is stalled or failed, the hub may not have been stopped, so
       // armMotion() stays blocked even after the host-side confirmation window has expired.
-      const sGen = this.stateGen;
       this.stopWritesInFlight++;
       this.transport
         .sendLine(target === 'ALL' ? 'STOP' : `STOP ${target}`, {
           onWriteStart: () => {
             w.wireStarted = true;
+            if (w.settled) quarantineUnanswered();
           },
         })
         .then(() => {
@@ -826,10 +892,19 @@ export class CommandArbiter {
         })
         .catch((e) => {
           if (this.stateGen === sGen) this.stopWriteFaulted = true;
+          if (w.wireStarted) quarantineUnanswered();
           this.settleStop(w, 'WRITE_ERROR', errMsg(e));
         })
         .finally(() => {
-          if (this.stateGen === sGen) this.stopWritesInFlight--;
+          writeSettled = true;
+          if (this.stateGen === sGen) {
+            this.stopWritesInFlight--;
+            const settledAt = Date.now();
+            for (const entry of ownedStale) {
+              entry.inFlight = false; // the TTL window now starts from the moment the write settled
+              entry.at = settledAt;
+            }
+          }
         });
     });
     if (armChanged) this.notifyArm('DISARMED'); // only after STOP has been handed to the transport
@@ -986,7 +1061,9 @@ export class CommandArbiter {
     if (target === 'OFF') this.requireLocal();
     if (target !== 'ALL' && target !== 'OFF') reqNodeId(target);
     this.requireConnected();
-    return this.transport.sendLine(`TELEM ${target}`);
+    const line = `TELEM ${target}`;
+    // TELEM OFF is local-only: tracked so a switch to observe_only can abort it while it is still queued.
+    return target === 'OFF' ? this.sendLocalOnlyLine(line) : this.transport.sendLine(line);
   }
 
   requestStatus(): Promise<void> {
@@ -1003,14 +1080,16 @@ export class CommandArbiter {
     if (ADMIN_VERBS.includes(verb)) {
       throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
     }
-    if (this.authority !== 'local' && !OBSERVE_ONLY_RAW_RE.test(line.trim().replace(/[ \t]+/g, ' '))) {
+    const observeAllowed = OBSERVE_ONLY_RAW_RE.test(line.trim().replace(/[ \t]+/g, ' '));
+    if (this.authority !== 'local' && !observeAllowed) {
       throw new ArbiterError('OBSERVE_ONLY', 'only read-only TELEM <1-5|ALL>, STATUS, HELP and ? are allowed in observe_only');
     }
     if (STRUCTURED_ONLY.includes(verb)) {
       throw new ArbiterError('USE_STRUCTURED_API', `${verb} must be sent through its structured arbiter API`);
     }
     this.requireConnected();
-    return this.transport.sendLine(line);
+    // Monitoring lines stay queued across a handoff; every other line is local-only and abortable while unwritten.
+    return observeAllowed ? this.transport.sendLine(line) : this.sendLocalOnlyLine(line);
   }
 
   // ---- P2: continuous POS / RAW (latest-value coalescing) ---------------------------------------

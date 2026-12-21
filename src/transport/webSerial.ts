@@ -96,6 +96,9 @@ export class WebSerialTransport implements ITransport {
   private readonly encoder = new TextEncoder();
   private readonly lineCbs = new Set<(line: string) => void>();
   private readonly stateCbs = new Set<(connected: boolean) => void>();
+  /** Connection transitions committed but not yet delivered (strict FIFO commit order). */
+  private readonly pendingStates: boolean[] = [];
+  private notifyingState = false;
 
   constructor(private readonly options: WebSerialOptions = {}) {
     this.baudRate = validateBaudRate(options.baudRate === undefined ? DEFAULT_BAUD_RATE : options.baudRate);
@@ -360,13 +363,28 @@ export class WebSerialTransport implements ITransport {
     return closing;
   }
 
+  /**
+   * A transition raised from inside a subscriber (e.g. disconnect() in an onStateChange(true) listener) is queued and
+   * delivered by the outermost call, so every subscriber observes the transitions in the order they were committed.
+   */
   private emitState(connected: boolean): void {
-    for (const cb of [...this.stateCbs]) {
-      try {
-        cb(connected);
-      } catch {
-        /* ignore subscriber errors */
+    this.pendingStates.push(connected);
+    if (this.notifyingState) return;
+    this.notifyingState = true;
+    try {
+      while (this.pendingStates.length > 0) {
+        const next = this.pendingStates.shift() as boolean;
+        for (const cb of [...this.stateCbs]) {
+          try {
+            cb(next);
+          } catch {
+            /* ignore subscriber errors */
+          }
+        }
       }
+    } finally {
+      this.pendingStates.length = 0;
+      this.notifyingState = false;
     }
   }
 }

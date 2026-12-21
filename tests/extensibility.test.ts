@@ -18,6 +18,7 @@ import {
   ArbiterError,
   CommandArbiter,
   type ArbiterOptions,
+  TIMING,
   type CalOutcome,
   type SgResult,
   type StopResult,
@@ -164,7 +165,6 @@ function errCode(e: unknown): string {
   return e instanceof ArbiterError ? e.code : `OTHER:${String(e)}`;
 }
 
-/** Runs `fn`; returns the ArbiterError code if it throws synchronously or returns a promise that rejects. */
 /** Catches ONLY a synchronous throw. A call that returns (even a rejecting promise) yields 'RETURNED'. */
 function syncCodeOf(fn: () => unknown): string {
   try {
@@ -176,6 +176,7 @@ function syncCodeOf(fn: () => unknown): string {
   }
 }
 
+/** Runs `fn`; returns the ArbiterError code if it throws synchronously or returns a promise that rejects. */
 async function codeOf(fn: () => unknown): Promise<string | undefined> {
   let code: string | undefined;
   try {
@@ -727,6 +728,107 @@ describe('observe_only handoff under transport backpressure', () => {
   });
 });
 
+describe('queued MODE PID|RAW writes are aborted by disarm and E-STOP', () => {
+  const settle = (p: Promise<void>): Promise<string> =>
+    p.then(
+      () => 'written',
+      (e: Error) => e.message,
+    );
+
+  it('disarmMotion() aborts a held MODE PID so releasing the transport sends nothing', async () => {
+    const { t, arb } = await queuedRig();
+    arb.armMotion();
+    const mode = settle(arb.setMode(1, 'PID'));
+    await flush();
+    expect(t.heldLines()).toEqual(['MODE 1 PID']);
+    await arb.disarmMotion();
+    expect(await mode).toBe('Write aborted');
+    expect(t.heldLines()).toEqual([]);
+    t.release();
+    expect(t.sent.filter((l) => l.startsWith('MODE'))).toEqual([]);
+  });
+
+  it('emergencyStop() aborts a held MODE ALL RAW so only STOP is transmitted', async () => {
+    const { t, arb } = await queuedRig();
+    arb.armMotion();
+    const mode = settle(arb.setMode('ALL', 'RAW'));
+    await flush();
+    expect(t.heldLines()).toEqual(['MODE ALL RAW']);
+    const stop = track<StopResult>(arb.emergencyStop());
+    await flush();
+    expect(await mode).toBe('Write aborted');
+    expect(t.heldLines()).toEqual(['STOP']); // the STOP itself is never abortable
+    t.release();
+    expect(t.sent.filter((l) => /^(MODE|STOP)/.test(l))).toEqual(['STOP']);
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
+    await flush();
+    expect(stop.done).toBe(false); // no node known online: nothing to confirm, but also nothing wrongly confirmed
+  });
+
+  it('a MODE PID that already started is left alone by disarm', async () => {
+    const { t, arb } = await queuedRig();
+    arb.armMotion();
+    const mode = settle(arb.setMode(1, 'PID'));
+    await flush();
+    t.release();
+    expect(await mode).toBe('written');
+    await arb.disarmMotion();
+    expect(t.sent.filter((l) => l.startsWith('MODE'))).toEqual(['MODE 1 PID']);
+  });
+});
+
+describe('local-only raw writes queued before the handoff are aborted, monitoring ones are kept', () => {
+  const settle = (p: Promise<void>): Promise<string> =>
+    p.then(
+      () => 'written',
+      (e: Error) => e.message,
+    );
+
+  it('aborts TELEM OFF (both routes) but still transmits TELEM ALL and STATUS', async () => {
+    const { t, arb } = await queuedRig();
+    const off1 = settle(arb.requestTelem('OFF'));
+    const off2 = settle(arb.sendRaw('  telem   off '));
+    const all = settle(arb.requestTelem('ALL'));
+    const status = settle(arb.sendRaw('STATUS'));
+    await flush();
+    expect(t.heldLines()).toEqual(['TELEM OFF', '  telem   off ', 'TELEM ALL', 'STATUS']);
+    arb.setControlAuthority('observe_only');
+    await flush();
+    expect(await off1).toBe('Write aborted');
+    expect(await off2).toBe('Write aborted');
+    expect(t.heldLines()).toEqual(['TELEM ALL', 'STATUS']); // monitoring is untouched
+    t.release();
+    expect(await all).toBe('written');
+    expect(await status).toBe('written');
+    expect(t.sent.filter((l) => /off/i.test(l))).toEqual([]);
+    expect(t.sent.slice(-2)).toEqual(['TELEM ALL', 'STATUS']);
+  });
+
+  it('leaves a TELEM OFF that already started untouched, and everything is allowed again in local', async () => {
+    const { t, arb } = await queuedRig();
+    const started = settle(arb.requestTelem('OFF'));
+    await flush();
+    t.release();
+    expect(await started).toBe('written');
+    arb.setControlAuthority('observe_only');
+    arb.setControlAuthority('local');
+    const again = settle(arb.requestTelem('OFF'));
+    await flush();
+    expect(t.heldLines()).toEqual(['TELEM OFF']);
+    t.release();
+    expect(await again).toBe('written');
+  });
+
+  it('a disconnect also aborts unwritten local-only writes', async () => {
+    const { t, arb } = await queuedRig();
+    const off = settle(arb.requestTelem('OFF'));
+    await flush();
+    await arb.disconnect();
+    expect(await off).toBe('Write aborted');
+    expect(t.heldLines()).toEqual([]);
+  });
+});
+
 describe('emergencyStop confirmation requires the STOP write to have started', () => {
   it('ignores a STOP reply that arrives before the STOP bytes are written, accepts it afterwards', async () => {
     const { t, arb } = await queuedRig();
@@ -836,6 +938,201 @@ describe('re-entrant setControlAuthority keeps causal order', () => {
     r.arb.setControlAuthority('observe_only');
     r.arb.setControlAuthority('local');
     expect(seen).toEqual(['observe_only', 'local']);
+  });
+});
+
+describe('a STOP that timed out while still queued is quarantined once it is written', () => {
+  const TELEM_1 =
+    '@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20';
+  const PAST_TTL = TIMING.STOP_HOST_TIMEOUT_MS + TIMING.STALE_TTL_MS + 1000;
+
+  async function scenario(firstTarget: 'ALL' | 1) {
+    const { t, arb } = await queuedRig();
+    t.emit(TELEM_1); // node 1 is known online, so a STOP ALL expects it
+    const first = track<StopResult>(arb.emergencyStop(firstTarget));
+    await flush();
+    expect(t.heldLines()).toEqual([firstTarget === 'ALL' ? 'STOP' : 'STOP 1']);
+    await vi.advanceTimersByTimeAsync(PAST_TTL); // the STOP never reaches the wire; its waiter times out
+    expect(first.value).toMatchObject({ confirmed: false, outcome: 'TIMEOUT' });
+    const second = track<StopResult>(arb.emergencyStop(1));
+    await flush();
+    t.release(); // both STOP frames are written now (first, then second)
+    await flush();
+    return { t, second };
+  }
+
+  it.each([1, 'ALL'] as const)('the reply to the timed-out STOP %s does not confirm the newer STOP 1', async (firstTarget) => {
+    const { t, second } = await scenario(firstTarget);
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK'); // answers the first (timed-out) STOP
+    await flush();
+    expect(second.done).toBe(false);
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK'); // answers the second STOP
+    await flush();
+    expect(second.value).toMatchObject({ target: 1, confirmed: true, outcome: 'ACK' });
+  });
+
+  it('a STOP that started before timing out is quarantined at the timeout (unchanged behaviour)', async () => {
+    const { t, arb } = await queuedRig();
+    const first = track<StopResult>(arb.emergencyStop(1));
+    await flush();
+    t.release(); // written immediately
+    await vi.advanceTimersByTimeAsync(TIMING.STOP_HOST_TIMEOUT_MS + 10);
+    expect(first.value).toMatchObject({ outcome: 'TIMEOUT' });
+    const second = track<StopResult>(arb.emergencyStop(1));
+    await flush();
+    t.release();
+    t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK'); // late reply of the first STOP
+    await flush();
+    expect(second.done).toBe(false);
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
+    await flush();
+    expect(second.value).toMatchObject({ confirmed: true });
+  });
+});
+
+describe('a finished SGZERO/SAVE stage is recorded before the next queued tune is pumped', () => {
+  /** Answers a PID write synchronously with an ACK line, like a hub whose reply is delivered inside sendLine. */
+  class ReplyingWs extends WsStub {
+    override async sendLine(line: string, options?: SendOptions): Promise<void> {
+      options?.onWriteStart?.();
+      this.sent.push(line);
+      if (line.startsWith('PID')) this.emit('@TUNE id=1 cmd=PID txn=9 result=ACK');
+    }
+  }
+
+  async function rigWithSwitchOnPid() {
+    const t = new ReplyingWs();
+    const store = new NodeStore(() => Date.now());
+    const arb = new CommandArbiter(t, { store });
+    await arb.connect();
+    store.subscribe((n) => {
+      if (n.lastTune?.cmd === 'PID' && n.lastTune.result === 'ACK') arb.setControlAuthority('observe_only');
+    });
+    return { t, arb };
+  }
+
+  it('SGZERO ACK: the PID pumped behind it triggers the switch, and the sequence still reports ramOnly true', async () => {
+    const { t, arb } = await rigWithSwitchOnPid();
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    const pid = track(arb.pid(1, 'A', 1, 2, 3)); // queued behind SGZERO
+    await flush();
+    expect(t.sent).toContain('SGZERO 1 5');
+    t.emit('@TUNE id=1 cmd=SGZERO txn=7 result=ACK');
+    expect(arb.getControlAuthority()).toBe('observe_only'); // switched synchronously inside the PID reply
+    await flush();
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', reason: 'OBSERVE_ONLY', persisted: false, ramOnly: true });
+    expect(pid.value).toMatchObject({ result: 'ACK', confirmed: true });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.sent.filter((l) => l.startsWith('SAVE'))).toEqual([]);
+  });
+
+  it('SAVE ACK: the sequence is already SAVED/persisted when the PID pumped behind it triggers the switch', async () => {
+    const { t, arb } = await rigWithSwitchOnPid();
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    await flush();
+    t.emit('@TUNE id=1 cmd=SGZERO txn=7 result=ACK');
+    await flush();
+    expect(t.sent).toContain('SAVE 1');
+    const pid = track(arb.pid(1, 'A', 1, 2, 3)); // queued behind the in-flight SAVE
+    await flush();
+    t.emit('@TUNE id=1 cmd=SAVE txn=8 result=ACK');
+    expect(arb.getControlAuthority()).toBe('observe_only');
+    await flush();
+    expect(sg.value).toMatchObject({ outcome: 'SAVED', persisted: true, ramOnly: false });
+    expect(pid.value).toMatchObject({ result: 'ACK' });
+  });
+});
+
+describe('a re-entrant disconnect() from a connect notification keeps state events in order', () => {
+  it('later subscribers see [true, false]; the arbiter writes no TELEM ALL to the closed session and reports no error', async () => {
+    const f = fakePort();
+    const t = new WebSerialTransport({ requestPort: async () => f.port });
+    t.onStateChange((c) => {
+      if (c) void t.disconnect(); // an early subscriber closes the session as soon as it opens
+    });
+    const arb = new CommandArbiter(t);
+    const errors: Error[] = [];
+    arb.onError((e) => errors.push(e));
+    const seen: boolean[] = [];
+    t.onStateChange((c) => seen.push(c));
+    await t.connect();
+    await vi.advanceTimersByTimeAsync(600); // let the asynchronous port release finish
+    expect(seen).toEqual([true, false]);
+    expect(t.isConnected()).toBe(false);
+    expect(errors).toEqual([]);
+    expect(arb.getArmState()).toBe('DISARMED');
+  });
+
+  it('non-re-entrant connect and disconnect still notify synchronously and isolate a throwing subscriber', async () => {
+    const f = fakePort();
+    const t = new WebSerialTransport({ requestPort: async () => f.port });
+    const seen: boolean[] = [];
+    t.onStateChange(() => {
+      throw new Error('bad subscriber');
+    });
+    t.onStateChange((c) => seen.push(c));
+    await t.connect();
+    expect(seen).toEqual([true]);
+    await t.disconnect();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(seen).toEqual([true, false]);
+  });
+});
+
+describe('wrist.joints count is checked before any element is read', () => {
+  const pathOf = (raw: Json): string | undefined => {
+    try {
+      parseHandProfile(raw);
+    } catch (e) {
+      return e instanceof ProfileValidationError ? e.path : `OTHER:${String(e)}`;
+    }
+    return undefined;
+  };
+
+  it('an oversized array fails at wrist.dof without touching a single element', () => {
+    const reads: string[] = [];
+    const trap = (prop: string | symbol): void => {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+        reads.push(prop);
+        throw new Error('element accessed');
+      }
+    };
+    const guarded = new Proxy(new Array(5), {
+      get(target, prop, receiver) {
+        trap(prop);
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) {
+        trap(prop);
+        return Reflect.has(target, prop);
+      },
+    });
+    const r = rawProfile('3f_human');
+    r.wrist.dof = 1;
+    r.wrist.joints = guarded;
+    expect(pathOf(r)).toBe('wrist.dof');
+    expect(reads).toEqual([]);
+  });
+
+  it('keeps the other wrist error paths and the valid dof 0 forms', () => {
+    const at = (mutate: (w: Json) => void): string | undefined => {
+      const r = rawProfile('3f_human');
+      mutate(r.wrist);
+      return pathOf(r);
+    };
+    expect(at((w) => (w.dof = 1))).toBe('wrist.dof'); // joints omitted
+    expect(at((w) => (w.joints = [wristJoint()]))).toBe('wrist.dof'); // dof 0 with one joint
+    expect(at((w) => ((w.dof = 2), (w.joints = [wristJoint()])))).toBe('wrist.dof');
+    expect(at((w) => (w.joints = 'x'))).toBe('wrist.joints');
+    expect(at((w) => ((w.dof = 1), (w.joints = [null])))).toBe('wrist.joints[0]');
+    expect(at((w) => ((w.dof = 1), (w.joints = new Array(1))))).toBe('wrist.joints[0]');
+    expect(at((w) => ((w.dof = 2), (w.joints = [wristJoint(), wristJoint()])))).toBe('wrist.joints');
+    expect(at((w) => ((w.dof = 1), (w.joints = [wristJoint({ axis: 'w' })])))).toBe('wrist.joints[0].axis');
+    expect(at((w) => (w.joints = []))).toBeUndefined(); // dof 0 with an empty array is still valid
+    expect(at(() => undefined)).toBeUndefined();
+    const empty = rawProfile('3f_human');
+    empty.wrist.joints = [];
+    expect(parseHandProfile(empty).wrist).toEqual({ offsetMm: [0, 0, 0], rpyDeg: [0, 0, 0], dof: 0 });
   });
 });
 

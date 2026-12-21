@@ -267,14 +267,18 @@ function parseWristDof(wrist: Record<string, unknown>): { dof: number; joints?: 
   if (typeof dof !== 'number' || !Number.isInteger(dof) || dof < 0 || dof > MAX_WRIST_DOF) {
     fail('wrist.dof', `must be an integer 0..${MAX_WRIST_DOF}`);
   }
-  let joints: WristJointSpec[] = [];
-  if (wrist.joints !== undefined) {
-    if (!Array.isArray(wrist.joints)) fail('wrist.joints', 'must be an array');
-    const arr: unknown[] = wrist.joints;
-    for (let i = 0; i < arr.length; i++) if (!(i in arr)) fail(`wrist.joints[${i}]`, 'must be an object');
-    joints = arr.map((j, i) => parseWristJoint(j, `wrist.joints[${i}]`));
+  if (wrist.joints === undefined) {
+    if (dof !== 0) fail('wrist.dof', `must equal the number of wrist.joints (dof ${dof}, joints 0)`);
+    return { dof };
   }
-  if (joints.length !== dof) fail('wrist.dof', `must equal the number of wrist.joints (dof ${dof}, joints ${joints.length})`);
+  if (!Array.isArray(wrist.joints)) fail('wrist.joints', 'must be an array');
+  const arr: unknown[] = wrist.joints;
+  // The count is checked BEFORE any element is read, so an oversized array is never traversed or parsed.
+  if (arr.length !== dof) {
+    fail('wrist.dof', `must equal the number of wrist.joints (dof ${dof}, joints ${arr.length})`);
+  }
+  for (let i = 0; i < arr.length; i++) if (!(i in arr)) fail(`wrist.joints[${i}]`, 'must be an object');
+  const joints = arr.map((j, i) => parseWristJoint(j, `wrist.joints[${i}]`));
   const names = new Set<string>();
   for (const j of joints) {
     if (names.has(j.name)) fail('wrist.joints', `duplicate joint name '${j.name}'`);
