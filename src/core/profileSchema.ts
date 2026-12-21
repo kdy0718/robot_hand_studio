@@ -382,8 +382,12 @@ function parsePresets(v: unknown, fingers: Map<number, FingerDef>): PosePreset[]
   if (v === undefined) return [];
   if (!Array.isArray(v)) fail('presets', 'must be an array');
   const seen = new Set<string>();
-  return v.map((p, i) => {
+  const out: PosePreset[] = [];
+  for (let i = 0; i < v.length; i++) {
     const path = `presets[${i}]`;
+    // A sparse-array hole is not an object; Array.prototype.map would silently skip it.
+    if (!(i in v)) fail(path, 'must be an object');
+    const p: unknown = v[i];
     if (!isRecord(p)) fail(path, 'must be an object');
     const id = str(p.id, `${path}.id`);
     if (seen.has(id)) fail(`${path}.id`, `duplicate preset id '${id}'`);
@@ -412,8 +416,9 @@ function parsePresets(v: unknown, fingers: Map<number, FingerDef>): PosePreset[]
       }
       targets[nodeId] = { sg90, mcp, pip };
     }
-    return { id, name: str(p.name, `${path}.name`), targets };
-  });
+    out.push({ id, name: str(p.name, `${path}.name`), targets });
+  }
+  return out;
 }
 
 /** Strict validator. Throws ProfileValidationError on any invalid or non-finite value. */
@@ -446,7 +451,12 @@ export function parseHandProfile(raw: unknown): HandProfile {
   }
 
   if (!Array.isArray(raw.fingers) || raw.fingers.length === 0) fail('fingers', 'must be a non-empty array');
-  const fingers = raw.fingers.map((f, i) => parseFinger(f, `fingers[${i}]`));
+  const fingers: FingerDef[] = [];
+  for (let i = 0; i < raw.fingers.length; i++) {
+    // A sparse-array hole is not an object; Array.prototype.map would silently skip it.
+    if (!(i in raw.fingers)) fail(`fingers[${i}]`, 'must be an object');
+    fingers.push(parseFinger(raw.fingers[i], `fingers[${i}]`));
+  }
   const byId = new Map<number, FingerDef>();
   for (const f of fingers) {
     if (byId.has(f.nodeId)) fail('fingers', `duplicate nodeId ${f.nodeId}`);

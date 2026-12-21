@@ -169,6 +169,14 @@ type StaleMode = 'until_stop' | 'timeout_only';
 interface StopWait {
   target: 'ALL' | NodeId;
   expected: NodeId[];
+  /**
+   * Nodes that may answer this STOP: the target for a targeted STOP; for a broadcast, every node not known offline
+   * (plus nodes that report online while the waiter is open). A broadcast reply from a node outside `expected` is still
+   * owned by this waiter, so it can never confirm a later targeted STOP.
+   */
+  candidates: Set<NodeId>;
+  /** Registers replies still owed to this STOP in `staleStops` (idempotent; set by emergencyStop). */
+  quarantineUnanswered: () => void;
   replies: Map<NodeId, TuneResult>;
   timer: ReturnType<typeof setTimeout> | null;
   settled: boolean;
@@ -247,6 +255,20 @@ function clamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
+/** Runs a subscriber so neither a synchronous throw nor a rejected returned promise can escape (delivery stays synchronous). */
+function invokeIsolated<T>(cb: (arg: T) => void, arg: T): void {
+  try {
+    const res: unknown = cb(arg);
+    if (typeof (res as PromiseLike<unknown> | null | undefined)?.then === 'function') {
+      (res as PromiseLike<unknown>).then(undefined, () => {
+        /* isolate async subscriber rejection */
+      });
+    }
+  } catch {
+    /* isolate subscriber error */
+  }
+}
+
 function reqNodeId(id: number): void {
   if (!Number.isInteger(id) || id < MIN_NODE_ID || id > MAX_NODE_ID) {
     throw new ArbiterError('INVALID_ARGUMENT', `node id must be an integer ${MIN_NODE_ID}..${MAX_NODE_ID}`);
@@ -284,6 +306,8 @@ export class CommandArbiter {
   private readonly armCbs = new Set<(s: ArmState) => void>();
   private readonly errCbs = new Set<(e: Error) => void>();
   private readonly onlineNodes = new Set<NodeId>();
+  /** Nodes whose latest telemetry said online=0; every other node may still answer a broadcast STOP. */
+  private readonly knownOfflineNodes = new Set<NodeId>();
   private readonly slots = new Map<NodeId, NodeSlot>();
   private stale: Array<{ id: NodeId; cmd: TuneCmd; at: number; mode: StaleMode }> = [];
   private staleStops: StaleStop[] = [];
@@ -292,6 +316,10 @@ export class CommandArbiter {
   private stateGen = 0;
   private stopWritesInFlight = 0;
   private stopWriteFaulted = false;
+  /** A broadcast STOP ended without confirmation: the whole hub may not be stopped. Cleared only by a confirmed STOP ALL. */
+  private stopUnconfirmedAll = false;
+  /** Nodes whose latest STOP ended without confirmation. Cleared only by a confirmed STOP covering the node. */
+  private readonly stopUnconfirmedNodes = new Set<NodeId>();
   private jogGen = 0;
   private jogPendingId: NodeId | null = null;
   private jogAbort: AbortController | null = null;
@@ -387,13 +415,7 @@ export class CommandArbiter {
       if (!outer) return;
       while (this.pendingAuthorityEvents.length > 0) {
         const next = this.pendingAuthorityEvents.shift() as ControlAuthority;
-        for (const cb of [...this.authorityCbs]) {
-          try {
-            cb(next);
-          } catch {
-            /* isolate subscriber error */
-          }
-        }
+        for (const cb of [...this.authorityCbs]) invokeIsolated(cb, next);
       }
     } finally {
       if (outer) {
@@ -433,6 +455,15 @@ export class CommandArbiter {
       if (!mw.wireStarted && (target === 'ALL' || mw.target === 'ALL' || mw.target === target)) {
         mw.abort.abort();
         this.modeWrites.delete(mw);
+      }
+    }
+  }
+
+  /** Resolves CAL NUDGE requests that are still queued in the transport as PURGED (aborting them); written ones stay. */
+  private abortUnwrittenNudges(target: 'ALL' | NodeId = 'ALL'): void {
+    for (const pc of [...this.cals.values()]) {
+      if (pc.cmd === 'NUDGE' && !pc.wireStarted && (target === 'ALL' || pc.id === target)) {
+        this.resolveCal(pc, 'PURGED');
       }
     }
   }
@@ -487,8 +518,14 @@ export class CommandArbiter {
     this.requireLocal();
     this.requireConnected();
     // A STOP that is unconfirmed, still being written, or whose write failed means the hub may not be stopped.
-    if (this.stops.length > 0 || this.stopWritesInFlight > 0 || this.stopWriteFaulted) {
-      throw new ArbiterError('BUSY', 'cannot arm motion while an emergency stop is pending');
+    if (
+      this.stops.length > 0 ||
+      this.stopWritesInFlight > 0 ||
+      this.stopWriteFaulted ||
+      this.stopUnconfirmedAll ||
+      this.stopUnconfirmedNodes.size > 0
+    ) {
+      throw new ArbiterError('BUSY', 'cannot arm motion while an emergency stop is pending or unconfirmed');
     }
     if (this.p2Timer === null) {
       this.p2Timer = setInterval(() => this.flushP2(), this.posFlushMs);
@@ -511,6 +548,8 @@ export class CommandArbiter {
       this.p2.clear();
       this.abortMotion('ALL'); // unsent POS/RAW frames must not reach the wire after disarm
       this.abortUnwrittenModes('ALL'); // ...nor a still-queued MODE PID|RAW (disarm, E-STOP, observe_only, reset)
+      // ...nor a still-queued CAL NUDGE (motor PWM). resetAll() resolves every pending CAL as DISCONNECTED instead.
+      if (!this.resetting) this.abortUnwrittenNudges('ALL');
     }
     if (this.arm === s) return false;
     this.arm = s;
@@ -541,13 +580,7 @@ export class CommandArbiter {
 
   /** Listener errors are isolated so they can never abort a safety path. */
   private notifyArm(s: ArmState): void {
-    for (const cb of [...this.armCbs]) {
-      try {
-        cb(s);
-      } catch {
-        /* isolate subscriber error */
-      }
-    }
+    for (const cb of [...this.armCbs]) invokeIsolated(cb, s);
   }
 
   private requireConnected(): void {
@@ -574,6 +607,8 @@ export class CommandArbiter {
     this.stateGen++; // detaches write-completion bookkeeping of the previous session
     this.stopWritesInFlight = 0;
     this.stopWriteFaulted = false;
+    this.stopUnconfirmedAll = false;
+    this.stopUnconfirmedNodes.clear();
     let armChanged = false;
     try {
       this.stopJogLocal();
@@ -590,6 +625,7 @@ export class CommandArbiter {
       this.staleStops = [];
       this.staleCals = [];
       this.onlineNodes.clear();
+      this.knownOfflineNodes.clear();
     } finally {
       this.resetting = false;
     }
@@ -598,13 +634,7 @@ export class CommandArbiter {
 
   private report(e: unknown): void {
     const err = e instanceof Error ? e : new Error(String(e));
-    for (const cb of [...this.errCbs]) {
-      try {
-        cb(err);
-      } catch {
-        /* isolate subscriber error */
-      }
-    }
+    for (const cb of [...this.errCbs]) invokeIsolated(cb, err);
   }
 
   // ---- incoming ---------------------------------------------------------------------------
@@ -615,8 +645,15 @@ export class CommandArbiter {
     // emergencyStop() already sees this node as online and the command state consistent.
     try {
       if (p.kind === 'telem') {
-        if (p.online) this.onlineNodes.add(p.id);
-        else this.onlineNodes.delete(p.id);
+        if (p.online) {
+          this.onlineNodes.add(p.id);
+          this.knownOfflineNodes.delete(p.id);
+          // A node that comes online while a broadcast STOP is open may answer it.
+          for (const w of this.stops) if (!w.settled && w.target === 'ALL') w.candidates.add(p.id);
+        } else {
+          this.onlineNodes.delete(p.id);
+          this.knownOfflineNodes.add(p.id);
+        }
       } else if (p.kind === 'tune') {
         this.onTune(p);
       } else if (p.kind === 'cal') {
@@ -807,10 +844,25 @@ export class CommandArbiter {
       // Each STOP reply is consumed by exactly one waiter. Waiters that explicitly expect this node go first,
       // so an unsettled STOP ALL (e.g. with no known online nodes) cannot starve a targeted STOP.
       // Only a STOP whose bytes were handed to the writer can be answered: an old reply must not confirm a queued one.
+      // A broadcast owns the replies of every node that may answer it (`candidates`), not only of `expected`, so a
+      // late broadcast reply from a node outside the initial snapshot cannot confirm a later targeted STOP. Owners are
+      // served in FIFO order. A broadcast with nothing expected can never confirm, so it only matches as a last resort.
+      const owns = (x: StopWait): boolean =>
+        !x.settled &&
+        x.wireStarted &&
+        !x.replies.has(t.id) &&
+        (x.target === t.id ||
+          x.expected.includes(t.id) ||
+          (x.target === 'ALL' && x.expected.length > 0 && (x.candidates.has(t.id) || this.onlineNodes.has(t.id))));
       const w =
-        this.stops.find((x) => !x.settled && x.wireStarted && x.expected.includes(t.id) && !x.replies.has(t.id)) ??
+        this.stops.find(owns) ??
         this.stops.find(
-          (x) => !x.settled && x.wireStarted && (x.target === 'ALL' || x.target === t.id) && !x.replies.has(t.id),
+          (x) =>
+            !x.settled &&
+            x.wireStarted &&
+            !x.replies.has(t.id) &&
+            x.target === 'ALL' &&
+            (x.candidates.has(t.id) || this.onlineNodes.has(t.id)),
         );
       if (w) this.recordStop(w, t);
       return;
@@ -844,10 +896,17 @@ export class CommandArbiter {
     }
     const armChanged = this.setArm('DISARMED', false);
     const expected = target === 'ALL' ? this.getOnlineNodes() : [target];
+    // Who may answer: the target, or for a broadcast every node not known to be offline (telemetry may be incomplete).
+    const candidates = new Set<NodeId>(expected);
+    if (target === 'ALL') {
+      for (let id = MIN_NODE_ID; id <= MAX_NODE_ID; id++) if (!this.knownOfflineNodes.has(id)) candidates.add(id);
+    }
     const result = new Promise<StopResult>((resolve) => {
       const w: StopWait = {
         target,
         expected,
+        candidates,
+        quarantineUnanswered: () => undefined, // replaced below once the closure state exists
         replies: new Map(),
         timer: null,
         settled: false,
@@ -865,7 +924,8 @@ export class CommandArbiter {
         if (quarantined || this.stateGen !== sGen) return;
         quarantined = true;
         const now = Date.now();
-        const ids = w.target === 'ALL' ? new Set<NodeId>([...w.expected, ...this.onlineNodes]) : w.expected;
+        const ids =
+          w.target === 'ALL' ? new Set<NodeId>([...w.candidates, ...w.expected, ...this.onlineNodes]) : w.expected;
         for (const id of ids) {
           if (w.replies.has(id)) continue;
           const entry: StaleStop = { id, at: now, inFlight: !writeSettled };
@@ -873,6 +933,7 @@ export class CommandArbiter {
           this.staleStops.push(entry);
         }
       };
+      w.quarantineUnanswered = quarantineUnanswered;
       w.timer = setTimeout(() => {
         if (w.wireStarted) quarantineUnanswered();
         this.settleStop(w, 'TIMEOUT');
@@ -887,9 +948,8 @@ export class CommandArbiter {
             if (w.settled) quarantineUnanswered();
           },
         })
-        .then(() => {
-          if (this.stateGen === sGen) this.stopWriteFaulted = false;
-        })
+        // A completed write is NOT a confirmation: stopWriteFaulted / the unconfirmed latches are cleared only by a
+        // confirmed STOP (see settleStop), never merely because some STOP write resolved.
         .catch((e) => {
           if (this.stateGen === sGen) this.stopWriteFaulted = true;
           if (w.wireStarted) quarantineUnanswered();
@@ -935,9 +995,37 @@ export class CommandArbiter {
     else if (allAck) outcome = 'ACK';
     else if (results.includes('REJECTED') || [...w.replies.values()].includes('REJECTED')) outcome = 'REJECTED';
     else outcome = 'TIMEOUT';
+    const confirmed = allAck && outcome === 'ACK';
+    if (forced !== 'DISCONNECTED') {
+      // Replies still owed to a STOP that reached the wire must not confirm a newer STOP.
+      if (w.wireStarted) w.quarantineUnanswered();
+      // Motion stays blocked until a confirmed STOP covers whatever this one left unconfirmed.
+      if (confirmed) {
+        if (w.target === 'ALL') {
+          this.stopWriteFaulted = false;
+          this.stopUnconfirmedAll = false;
+          for (const id of w.expected) this.stopUnconfirmedNodes.delete(id);
+          for (const id of [...this.stopUnconfirmedNodes]) {
+            if (!this.onlineNodes.has(id)) this.stopUnconfirmedNodes.delete(id);
+          }
+        } else {
+          this.stopUnconfirmedNodes.delete(w.target);
+          if (!this.stopUnconfirmedAll && this.stopUnconfirmedNodes.size === 0) this.stopWriteFaulted = false;
+        }
+      } else if (w.target === 'ALL') {
+        const affected = new Set<NodeId>([...w.expected, ...this.onlineNodes]);
+        if (affected.size === 0 || forced === 'WRITE_ERROR') this.stopUnconfirmedAll = true;
+        for (const id of affected) {
+          if (forced !== 'WRITE_ERROR' && w.replies.get(id) === 'ACK') this.stopUnconfirmedNodes.delete(id);
+          else this.stopUnconfirmedNodes.add(id);
+        }
+      } else {
+        this.stopUnconfirmedNodes.add(w.target);
+      }
+    }
     w.resolve({
       target: w.target,
-      confirmed: allAck && outcome === 'ACK',
+      confirmed,
       outcome,
       expected: [...w.expected],
       nodes,
@@ -1052,6 +1140,7 @@ export class CommandArbiter {
       }
       this.abortMotion(target); // drop this node's unsent POS/RAW frames from the transport queue
       this.abortUnwrittenModes(target); // ...and this node's unsent MODE PID|RAW frames
+      this.abortUnwrittenNudges(target); // ...and this node's unsent CAL NUDGE frames
     }
     return this.transport.sendLine(`MODE ${target} ${mode}`);
   }
@@ -1347,8 +1436,10 @@ export class CommandArbiter {
         this.stopJogLocal();
       }
     } catch (e) {
+      // Snapshot BEFORE stopJogLocal(): it aborts the signal itself, which would hide a genuine write failure.
+      const wasAborted = jogAbort.signal.aborted;
       if (this.jog === j) this.stopJogLocal();
-      if (!jogAbort.signal.aborted) throw e; // an aborted (never-sent) jog frame is not an error
+      if (!wasAborted) throw e; // an aborted (never-sent) jog frame is not an error
     } finally {
       j.sending = false;
     }
@@ -1429,8 +1520,11 @@ export class CommandArbiter {
     const line = cmd === 'SGZERO' ? `SGZERO ${sg.id} ${fmt(sg.deg)}` : `SAVE ${sg.id}`;
     sg.timer = setTimeout(() => {
       if (this.sg !== sg) return;
-      if (sg.current && !sg.current.done) this.finishTune(sg.current, 'PURGED', 'host');
+      const cur = sg.current;
+      // End the sequence BEFORE finishing the tune: finishTune() may pump a queued tune synchronously.
       this.endSg(sg, cmd === 'SGZERO' ? 'SGZERO_TIMEOUT' : 'SAVE_TIMEOUT');
+      // Without a STOP an already-written stage is still live on the hub: hold the slot until its reply drains.
+      if (cur && !cur.done) this.finishTune(cur, 'PURGED', 'host', undefined, undefined, !this.resetting);
     }, TIMING.SG_STAGE_TIMEOUT_MS);
     let outcome: Promise<TuneOutcome>;
     try {
@@ -1497,10 +1591,10 @@ export class CommandArbiter {
   private cancelSg(reason?: string): void {
     const sg = this.sg;
     if (!sg) return;
-    // Without a STOP the abandoned command is still live on the hub: hold the slot until its reply drains.
-    if (sg.current && !sg.current.done) {
-      this.finishTune(sg.current, 'PURGED', 'host', undefined, undefined, !this.resetting);
-    }
+    const cur = sg.current;
+    // End the sequence BEFORE finishing the tune: finishTune() may pump a queued tune synchronously.
     this.endSg(sg, 'CANCELLED', reason);
+    // Without a STOP the abandoned command is still live on the hub: hold the slot until its reply drains.
+    if (cur && !cur.done) this.finishTune(cur, 'PURGED', 'host', undefined, undefined, !this.resetting);
   }
 }

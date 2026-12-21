@@ -1379,7 +1379,10 @@ describe('second audit: stale replies, STOP waiters and event order', () => {
     await vi.advanceTimersByTimeAsync(4010);
     expect(old.value?.outcome).toBe('SGZERO_TIMEOUT');
     const fresh = track(arb.sgzeroAndSave(1, 6));
-    await vi.advanceTimersByTimeAsync(0);
+    // The timed-out SGZERO was already written, so its slot drains until the host deadline: the replacement SGZERO is
+    // pumped only afterwards and a late ACK of the first attempt can no longer be mistaken for the replacement's ACK.
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(t.sentLines.filter((l) => l.startsWith('SGZERO'))).toEqual(['SGZERO 1 5', 'SGZERO 1 6']);
     t.emit('@TUNE id=1 cmd=SGZERO txn=9 result=ACK');
     await vi.advanceTimersByTimeAsync(0);
     expect(t.sentLines).toContain('SAVE 1');
@@ -1584,6 +1587,15 @@ describe('second audit: CAL quarantine and serial backpressure', () => {
     expect(() => arb.armMotion()).toThrow(/pending/); // STOP still not on the wire
     t.release();
     await vi.advanceTimersByTimeAsync(0);
+    // The STOP is on the wire now, but it was never confirmed: motion stays blocked until a confirmed STOP covers it.
+    expect(() => arb.armMotion()).toThrow(/pending/);
+    const confirm = track(arb.emergencyStop());
+    for (let round = 0; round < 2; round++) {
+      // round 0 answers the quarantined first STOP, round 1 answers the confirming one
+      for (const id of [1, 2, 3]) t.emit(`@TUNE id=${id} cmd=STOP txn=${id + round * 3} result=ACK`);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(confirm.value).toMatchObject({ confirmed: true, outcome: 'ACK' });
     expect(() => arb.armMotion()).not.toThrow();
 
     const { t: t2, arb: arb2 } = await silentRig();

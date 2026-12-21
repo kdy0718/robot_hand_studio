@@ -47,10 +47,30 @@ interface WriteItem {
   onWriteStart?: () => void;
   /** Detaches the AbortSignal listener (set only while the item is still queued). */
   cleanupAbort?: () => void;
+  /** True once resolve/reject has been called; settlement is once-only. */
+  settled: boolean;
 }
 
 function toError(e: unknown): Error {
   return e instanceof Error ? e : new Error(String(e));
+}
+
+/** Once-only success settlement of a queued write. */
+function resolveWriteItem(item: WriteItem): void {
+  if (item.settled) return;
+  item.settled = true;
+  item.cleanupAbort?.();
+  item.cleanupAbort = undefined;
+  item.resolve();
+}
+
+/** Once-only failure settlement of a queued write. */
+function rejectWriteItem(item: WriteItem, err: Error): void {
+  if (item.settled) return;
+  item.settled = true;
+  item.cleanupAbort?.();
+  item.cleanupAbort = undefined;
+  item.reject(err);
 }
 
 /** Longest time teardown waits for a writer that is stuck on a stalled in-flight write before moving on. */
@@ -93,6 +113,8 @@ export class WebSerialTransport implements ITransport {
   /** Session whose pumpWrites() currently owns the writer (null when idle). Scoped so a wedged old session cannot block a new one. */
   private writingSid: number | null = null;
   private writeQueue: WriteItem[] = [];
+  /** Item currently handed to writer.write() (null when idle); settled by teardown() if the sink wedges. */
+  private activeWrite: WriteItem | null = null;
   private readonly encoder = new TextEncoder();
   private readonly lineCbs = new Set<(line: string) => void>();
   private readonly stateCbs = new Set<(connected: boolean) => void>();
@@ -185,12 +207,14 @@ export class WebSerialTransport implements ITransport {
 
   async disconnect(): Promise<void> {
     this.disconnectRequested = true;
-    if (this.connecting && !this.connected) {
-      await this.connecting.catch(() => undefined);
-      return;
-    }
+    // The closing barrier is checked first (as in connect()): a re-entrant disconnect() raised from an
+    // onStateChange(true) subscriber while openSession() is still draining must await the teardown in flight.
     if (this.closing) {
       await this.closing;
+      return;
+    }
+    if (this.connecting && !this.connected) {
+      await this.connecting.catch(() => undefined);
       return;
     }
     if (!this.port && !this.connected) return;
@@ -211,7 +235,15 @@ export class WebSerialTransport implements ITransport {
     const bytes = this.encoder.encode(line + '\n');
     const sid = this.sessionId;
     return new Promise<void>((resolve, reject) => {
-      const item: WriteItem = { bytes, isStop, sid, resolve, reject, onWriteStart: options?.onWriteStart };
+      const item: WriteItem = {
+        bytes,
+        isStop,
+        sid,
+        resolve,
+        reject,
+        onWriteStart: options?.onWriteStart,
+        settled: false,
+      };
       if (signal) {
         const onAbort = (): void => {
           const idx = this.writeQueue.indexOf(item);
@@ -219,7 +251,7 @@ export class WebSerialTransport implements ITransport {
           item.cleanupAbort = undefined;
           if (idx >= 0) {
             this.writeQueue.splice(idx, 1); // still queued: it never reaches the wire
-            item.reject(new Error('Write aborted'));
+            rejectWriteItem(item, new Error('Write aborted'));
           } // already handed to the writer: its outcome is genuinely uncertain, let it finish
         };
         signal.addEventListener('abort', onAbort, { once: true });
@@ -229,11 +261,7 @@ export class WebSerialTransport implements ITransport {
         const evicted = this.writeQueue.filter((q) => !q.isStop);
         this.writeQueue = this.writeQueue.filter((q) => q.isStop);
         this.writeQueue.push(item);
-        for (const q of evicted) {
-          q.cleanupAbort?.();
-          q.cleanupAbort = undefined;
-          q.reject(new Error('Preempted by STOP'));
-        }
+        for (const q of evicted) rejectWriteItem(q, new Error('Preempted by STOP'));
       } else {
         this.writeQueue.push(item);
       }
@@ -251,15 +279,22 @@ export class WebSerialTransport implements ITransport {
         item.cleanupAbort = undefined;
         const writer = this.writer;
         if (!this.connected || !writer || this.sessionId !== item.sid) {
-          item.reject(new Error('Transport is not connected'));
+          rejectWriteItem(item, new Error('Transport is not connected'));
           continue;
         }
+        this.activeWrite = item;
         try {
           item.onWriteStart?.();
+          if (!this.connected || this.sessionId !== item.sid) {
+            rejectWriteItem(item, new Error('Transport disconnected'));
+            continue;
+          }
           await writer.write(item.bytes);
-          item.resolve();
+          resolveWriteItem(item);
         } catch (e) {
-          item.reject(toError(e));
+          rejectWriteItem(item, toError(e));
+        } finally {
+          if (this.activeWrite === item) this.activeWrite = null;
         }
       }
     } finally {
@@ -312,11 +347,10 @@ export class WebSerialTransport implements ITransport {
     this.connected = false;
     this.sessionId++;
     const queued = this.writeQueue.splice(0);
-    for (const q of queued) {
-      q.cleanupAbort?.();
-      q.cleanupAbort = undefined;
-      q.reject(new Error('Transport disconnected'));
-    }
+    for (const q of queued) rejectWriteItem(q, new Error('Transport disconnected'));
+    // A write already handed to writer.write() is no longer in the queue; if the sink wedges it must still settle.
+    const inFlight = this.activeWrite && this.activeWrite.sid === sid ? this.activeWrite : null;
+    if (inFlight && this.activeWrite === inFlight) this.activeWrite = null;
 
     const release = async (): Promise<void> => {
       try {
@@ -346,6 +380,11 @@ export class WebSerialTransport implements ITransport {
         writer?.releaseLock();
       } catch {
         /* ignore */
+      }
+      if (inFlight && !inFlight.settled) {
+        // Give pumpWrites() one microtask turn in case writer.write() settled alongside writer.abort().
+        await Promise.resolve();
+        rejectWriteItem(inFlight, new Error('Transport disconnected while write was in flight (outcome uncertain)'));
       }
       try {
         await port?.close();

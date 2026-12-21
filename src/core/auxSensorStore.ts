@@ -190,7 +190,12 @@ export class AuxSensorStore {
 
     for (const cb of [...this.listeners]) {
       try {
-        cb(stored);
+        const res: unknown = cb(stored);
+        if (typeof (res as PromiseLike<unknown> | null | undefined)?.then === 'function') {
+          (res as PromiseLike<unknown>).then(undefined, () => {
+            /* a faulty async subscriber must not escape listener isolation */
+          });
+        }
       } catch {
         /* a faulty subscriber must not break ingestion */
       }
