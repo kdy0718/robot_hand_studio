@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.pio/
+package-lock.json
+.ai/reviews/
