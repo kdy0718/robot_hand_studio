@@ -22,6 +22,7 @@ src/
     arbiter.ts
   core/
     nodeStore.ts
+    auxSensorStore.ts
     linkage.ts
     assetUrl.ts
     profileSchema.ts
@@ -50,6 +51,7 @@ tests/
   parser.test.ts
   linkage.test.ts
   transport.test.ts
+  extensibility.test.ts
   mockAndArbiter.test.ts
   kinematics.test.ts
   interpolatorAndPose.test.ts

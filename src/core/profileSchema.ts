@@ -92,12 +92,35 @@ export interface PosePreset {
   targets: PoseTargets;
 }
 
+export const PROFILE_SCHEMA_VERSION = 1;
+export type ProfileSchemaVersion = 1;
+/** Right-handed, Z-up, millimetres. Other frames (e.g. a Unity 'lhs_y_up_m' converter) must be added explicitly. */
+export type CoordinateFrame = 'rhs_z_up_mm';
+export const COORDINATE_FRAMES: readonly CoordinateFrame[] = ['rhs_z_up_mm'];
+export const DEFAULT_COORDINATE_FRAME: CoordinateFrame = 'rhs_z_up_mm';
+export const MAX_WRIST_DOF = 3;
+
+/** Reserved wrist joint slot (not yet used by kinematics). */
+export interface WristJointSpec {
+  name: string;
+  axis: JointAxis;
+  sign: 1 | -1;
+  minDeg: number;
+  maxDeg: number;
+  offsetFromPrevMm?: Vec3;
+}
+
 export interface HandProfile {
+  /** Defaults to 1 when omitted in JSON. */
+  schemaVersion: ProfileSchemaVersion;
+  /** Defaults to 'rhs_z_up_mm' when omitted in JSON. */
+  coordinateFrame: CoordinateFrame;
   id: string;
   name: string;
   handType: HandType;
   moduleClearanceMm: number;
-  wrist: { offsetMm: Vec3; rpyDeg: Vec3; dof: 0 };
+  /** `dof` 0..3; `joints` is present only when dof > 0 and then has exactly `dof` entries. */
+  wrist: { offsetMm: Vec3; rpyDeg: Vec3; dof: number; joints?: WristJointSpec[] };
   palm: { mesh?: string; meshAlignXyzRpy?: Vec6; fallbackDimensionsMm: Vec3 };
   fingers: FingerDef[];
   visuals: ProfileVisuals;
@@ -224,6 +247,40 @@ function parseLinkVisual(v: unknown, path: string): LinkVisual {
   if (v.meshAlignXyzRpy !== undefined) out.meshAlignXyzRpy = vec6(v.meshAlignXyzRpy, `${path}.meshAlignXyzRpy`);
   if (v.fallbackRadiusMm !== undefined) out.fallbackRadiusMm = posNum(v.fallbackRadiusMm, `${path}.fallbackRadiusMm`);
   return out;
+}
+
+function parseWristJoint(v: unknown, path: string): WristJointSpec {
+  if (!isRecord(v)) fail(path, 'must be an object');
+  const out: WristJointSpec = {
+    name: str(v.name, `${path}.name`),
+    axis: axisOf(v.axis, `${path}.axis`),
+    sign: signOf(v.sign, `${path}.sign`),
+    ...range(v, path, -180, 180),
+  };
+  if (v.offsetFromPrevMm !== undefined) out.offsetFromPrevMm = vec3(v.offsetFromPrevMm, `${path}.offsetFromPrevMm`);
+  return out;
+}
+
+/** wrist.dof is an integer 0..3; wrist.joints (optional) must match dof exactly (omitted/empty only for dof 0). */
+function parseWristDof(wrist: Record<string, unknown>): { dof: number; joints?: WristJointSpec[] } {
+  const dof = wrist.dof;
+  if (typeof dof !== 'number' || !Number.isInteger(dof) || dof < 0 || dof > MAX_WRIST_DOF) {
+    fail('wrist.dof', `must be an integer 0..${MAX_WRIST_DOF}`);
+  }
+  let joints: WristJointSpec[] = [];
+  if (wrist.joints !== undefined) {
+    if (!Array.isArray(wrist.joints)) fail('wrist.joints', 'must be an array');
+    const arr: unknown[] = wrist.joints;
+    for (let i = 0; i < arr.length; i++) if (!(i in arr)) fail(`wrist.joints[${i}]`, 'must be an object');
+    joints = arr.map((j, i) => parseWristJoint(j, `wrist.joints[${i}]`));
+  }
+  if (joints.length !== dof) fail('wrist.dof', `must equal the number of wrist.joints (dof ${dof}, joints ${joints.length})`);
+  const names = new Set<string>();
+  for (const j of joints) {
+    if (names.has(j.name)) fail('wrist.joints', `duplicate joint name '${j.name}'`);
+    names.add(j.name);
+  }
+  return dof === 0 ? { dof } : { dof, joints };
 }
 
 function parseNodeId(v: unknown, path: string): number {
@@ -366,8 +423,15 @@ export function parseHandProfile(raw: unknown): HandProfile {
     raw.moduleClearanceMm === undefined ? DEFAULT_MODULE_CLEARANCE_MM : num(raw.moduleClearanceMm, 'moduleClearanceMm');
   if (clearance < 0) fail('moduleClearanceMm', 'must be >= 0');
 
+  const schemaVersion = raw.schemaVersion === undefined ? PROFILE_SCHEMA_VERSION : raw.schemaVersion;
+  if (schemaVersion !== PROFILE_SCHEMA_VERSION) fail('schemaVersion', `unsupported schema version (supported: ${PROFILE_SCHEMA_VERSION})`);
+  const coordinateFrame = raw.coordinateFrame === undefined ? DEFAULT_COORDINATE_FRAME : raw.coordinateFrame;
+  if (!(COORDINATE_FRAMES as readonly unknown[]).includes(coordinateFrame)) {
+    fail('coordinateFrame', `must be one of ${COORDINATE_FRAMES.join(', ')}`);
+  }
+
   if (!isRecord(raw.wrist)) fail('wrist', 'must be an object');
-  if (raw.wrist.dof !== 0) fail('wrist.dof', 'must be 0 (reserved)');
+  const wristDof = parseWristDof(raw.wrist);
   if (!isRecord(raw.palm)) fail('palm', 'must be an object');
   const dims = vec3(raw.palm.fallbackDimensionsMm, 'palm.fallbackDimensionsMm');
   if (dims.some((d) => !(d > 0))) fail('palm.fallbackDimensionsMm', 'all dimensions must be > 0');
@@ -386,6 +450,8 @@ export function parseHandProfile(raw: unknown): HandProfile {
   }
 
   return {
+    schemaVersion: PROFILE_SCHEMA_VERSION,
+    coordinateFrame: coordinateFrame as CoordinateFrame,
     id: str(raw.id, 'id'),
     name: str(raw.name, 'name'),
     handType: handType as HandType,
@@ -393,7 +459,7 @@ export function parseHandProfile(raw: unknown): HandProfile {
     wrist: {
       offsetMm: vec3(raw.wrist.offsetMm, 'wrist.offsetMm'),
       rpyDeg: vec3(raw.wrist.rpyDeg, 'wrist.rpyDeg'),
-      dof: 0,
+      ...wristDof,
     },
     palm,
     fingers,

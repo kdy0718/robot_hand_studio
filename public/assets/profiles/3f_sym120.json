@@ -1,4 +1,6 @@
 {
+  "schemaVersion": 1,
+  "coordinateFrame": "rhs_z_up_mm",
   "id": "3f_sym120",
   "name": "3-Finger 120-degree Symmetric Gripper",
   "handType": "symmetric_120",

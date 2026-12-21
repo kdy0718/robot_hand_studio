@@ -1,6 +1,25 @@
 import { HUB_MAX_LINE_BYTES } from '../protocol/types';
 
-export type TransportKind = 'serial' | 'mock';
+export type TransportKind = 'serial' | 'mock' | 'websocket';
+
+/** Read-only description of what a transport can do; lets UI and bridge adapters avoid hard-coding a kind toggle. */
+export interface TransportCapabilities {
+  /** The transport exposes raw serial line settings (e.g. baud rate). */
+  readonly supportsRawSerialConfig: boolean;
+  /** The transport is (or can be) owned by an external bridge such as a Unity/VR process. */
+  readonly supportsExternalBridge: boolean;
+}
+
+/** Capabilities assumed for a transport that does not declare any. */
+export const DEFAULT_TRANSPORT_CAPABILITIES: TransportCapabilities = Object.freeze({
+  supportsRawSerialConfig: false,
+  supportsExternalBridge: false,
+});
+
+/** Returns the declared capabilities, or the conservative defaults when the transport declares none. */
+export function getTransportCapabilities(transport: ITransport): TransportCapabilities {
+  return transport.capabilities ?? DEFAULT_TRANSPORT_CAPABILITIES;
+}
 export type Unsubscribe = () => void;
 
 export interface SendOptions {
@@ -12,6 +31,8 @@ export interface SendOptions {
 
 export interface ITransport {
   readonly kind: TransportKind;
+  /** Optional, read-only capability descriptor. Absent means getTransportCapabilities() defaults apply. */
+  readonly capabilities?: TransportCapabilities;
   isConnected(): boolean;
   connect(): Promise<void>;
   disconnect(): Promise<void>;

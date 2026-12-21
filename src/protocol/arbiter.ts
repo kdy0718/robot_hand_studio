@@ -26,7 +26,15 @@ export type ArbiterErrorCode =
   | 'BUSY'
   | 'QUEUE_FULL'
   | 'ADMIN_BLOCKED'
-  | 'USE_STRUCTURED_API';
+  | 'USE_STRUCTURED_API'
+  | 'OBSERVE_ONLY';
+
+/**
+ * Who may drive the hardware through this arbiter.
+ * 'local' (default): normal operation. 'observe_only': an external owner (e.g. a Unity/VR bridge) controls the
+ * link; every local motion/tune/calibration command is refused. P0 emergencyStop() and read-only TELEM/STATUS stay allowed.
+ */
+export type ControlAuthority = 'local' | 'observe_only';
 
 export class ArbiterError extends Error {
   readonly code: ArbiterErrorCode;
@@ -116,8 +124,16 @@ export interface SgResult {
   reason?: string;
 }
 
+export const MIN_POS_FLUSH_INTERVAL_MS = 10;
+export const MAX_POS_FLUSH_INTERVAL_MS = 1000;
+
+/** Verbatim read-only hub CLI forms that sendRaw() still accepts in 'observe_only' (compared after whitespace normalisation). */
+const OBSERVE_ONLY_RAW_RE = /^(?:STATUS|HELP|\?|TELEM (?:ALL|OFF|[1-5]))$/i;
+
 export interface ArbiterOptions {
   store?: NodeStore;
+  /** P2 (POS/RAW) coalescing flush interval in ms: integer 10..1000, default TIMING.POS_FLUSH_MS (100 ms = 10 Hz). */
+  posFlushIntervalMs?: number;
 }
 
 interface PendingTune {
@@ -263,11 +279,18 @@ export class CommandArbiter {
   private activeAxis: CalAxis = 'A';
   private readonly p2 = new Map<string, string>();
   private p2Timer: ReturnType<typeof setInterval> | null = null;
+  private authority: ControlAuthority = 'local';
+  private readonly authorityCbs = new Set<(a: ControlAuthority) => void>();
+  private readonly posFlushMs: number;
 
   constructor(
     private readonly transport: ITransport,
     options: ArbiterOptions = {},
   ) {
+    // Validated before any transport subscription so a bad option leaves no listeners behind.
+    const flushMs = options.posFlushIntervalMs ?? TIMING.POS_FLUSH_MS;
+    reqIntRange('posFlushIntervalMs', flushMs, MIN_POS_FLUSH_INTERVAL_MS, MAX_POS_FLUSH_INTERVAL_MS);
+    this.posFlushMs = flushMs;
     this.store = options.store;
     this.unsubs.push(transport.onLine((l) => this.onLine(l)));
     this.unsubs.push(transport.onStateChange((c) => this.onState(c)));
@@ -294,6 +317,63 @@ export class CommandArbiter {
     return () => this.errCbs.delete(cb);
   }
 
+  getPosFlushIntervalMs(): number {
+    return this.posFlushMs;
+  }
+
+  // ---- control authority -------------------------------------------------------------------
+
+  getControlAuthority(): ControlAuthority {
+    return this.authority;
+  }
+
+  onControlAuthorityChange(cb: (a: ControlAuthority) => void): Unsubscribe {
+    this.authorityCbs.add(cb);
+    return () => this.authorityCbs.delete(cb);
+  }
+
+  /**
+   * Switches who may command the hardware. Idempotent (no event when unchanged). Entering 'observe_only' synchronously
+   * disarms (dropping buffered/unsent POS/RAW), cancels a pending SGZERO -> SAVE (its promise resolves CANCELLED /
+   * OBSERVE_ONLY), purges unsent tunes, and releases an active CAL JOG with `pwm 0`. Returning to 'local' never arms
+   * motion and never replays anything. P0 emergencyStop() is never gated by authority.
+   */
+  setControlAuthority(authority: ControlAuthority): void {
+    if (authority !== 'local' && authority !== 'observe_only') {
+      throw new ArbiterError('INVALID_ARGUMENT', "authority must be 'local' or 'observe_only'");
+    }
+    if (authority === this.authority) return;
+    this.authority = authority; // committed first: re-entrant callers already see the new authority
+    if (authority === 'observe_only') this.enterObserveOnly();
+    for (const cb of [...this.authorityCbs]) {
+      try {
+        cb(authority);
+      } catch {
+        /* isolate subscriber error */
+      }
+    }
+  }
+
+  private enterObserveOnly(): void {
+    // The jog release is the only asynchronous step. Its rejection is always handled: a write failure while still
+    // connected is reported, a failure because the link is gone is expected and ignored.
+    this.stopJog().catch((e) => {
+      if (this.transport.isConnected()) this.report(e);
+    });
+    const armChanged = this.setArm('DISARMED', false); // clears buffered POS/RAW and aborts unsent motion frames
+    this.cancelSg('OBSERVE_ONLY');
+    for (const slot of this.slots.values()) {
+      for (const p of slot.queue.splice(0)) this.finishTune(p, 'PURGED', 'host'); // never sent: safe to drop
+    }
+    if (armChanged) this.notifyArm('DISARMED');
+  }
+
+  private requireLocal(): void {
+    if (this.authority !== 'local') {
+      throw new ArbiterError('OBSERVE_ONLY', 'control authority is observe_only: local commands are blocked');
+    }
+  }
+
   async connect(): Promise<void> {
     await this.transport.connect();
   }
@@ -309,13 +389,14 @@ export class CommandArbiter {
 
   /** Explicit opt-in for POS/RAW/MODE PID|RAW/jog/nudge. Never done implicitly, never replays setpoints. */
   armMotion(): void {
+    this.requireLocal();
     this.requireConnected();
     // A STOP that is unconfirmed, still being written, or whose write failed means the hub may not be stopped.
     if (this.stops.length > 0 || this.stopWritesInFlight > 0 || this.stopWriteFaulted) {
       throw new ArbiterError('BUSY', 'cannot arm motion while an emergency stop is pending');
     }
     if (this.p2Timer === null) {
-      this.p2Timer = setInterval(() => this.flushP2(), TIMING.POS_FLUSH_MS);
+      this.p2Timer = setInterval(() => this.flushP2(), this.posFlushMs);
     }
     this.setArm('ARMED');
   }
@@ -455,6 +536,7 @@ export class CommandArbiter {
     line: string,
     onCreate?: (p: PendingTune) => void,
   ): Promise<TuneOutcome> {
+    this.requireLocal();
     reqNodeId(id);
     this.requireConnected();
     const v = validateOutgoingLine(line);
@@ -489,7 +571,7 @@ export class CommandArbiter {
       slot.inFlight = p;
       p.sent = true;
       // A queued serial writer may hold the frame for a while: the hub cannot answer until it is written.
-      p.wireStarted = this.transport.kind !== 'serial';
+      p.wireStarted = this.transport.kind === 'mock';
       p.timer = setTimeout(() => this.finishTune(p, 'TIMEOUT', 'host'), p.timeoutMs);
       this.transport
         .sendLine(p.line, {
@@ -778,6 +860,7 @@ export class CommandArbiter {
     if (mode !== 'IDLE' && mode !== 'RAW' && mode !== 'PID') {
       throw new ArbiterError('INVALID_ARGUMENT', 'mode must be IDLE, RAW or PID');
     }
+    if (mode !== 'IDLE') this.requireLocal(); // IDLE only stops motion and stays allowed in observe_only
     this.requireConnected();
     if (mode !== 'IDLE') this.requireArmed();
     else {
@@ -812,6 +895,9 @@ export class CommandArbiter {
     if (ADMIN_VERBS.includes(verb)) {
       throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
     }
+    if (this.authority !== 'local' && !OBSERVE_ONLY_RAW_RE.test(line.trim().replace(/[ \t]+/g, ' '))) {
+      throw new ArbiterError('OBSERVE_ONLY', 'only read-only TELEM <1-5|ALL|OFF>, STATUS, HELP and ? are allowed in observe_only');
+    }
     if (STRUCTURED_ONLY.includes(verb)) {
       throw new ArbiterError('USE_STRUCTURED_API', `${verb} must be sent through its structured arbiter API`);
     }
@@ -823,6 +909,7 @@ export class CommandArbiter {
 
   /** Buffers the latest POS per node; flushed every 100 ms while ARMED. Rejects (no buffering) if DISARMED. */
   pos(id: NodeId, sg90Deg: number, mcpDeg: number, pipDeg: number, maxPwm?: number): void {
+    this.requireLocal();
     this.requireArmed();
     reqNodeId(id);
     reqFloat32('sg90', sg90Deg);
@@ -838,6 +925,7 @@ export class CommandArbiter {
 
   /** Buffers the latest RAW per node (PWM clamped to -1000..1000). Rejects (no buffering) if DISARMED. */
   raw(id: NodeId, pwmA: number, pwmB: number): void {
+    this.requireLocal();
     this.requireArmed();
     reqNodeId(id);
     reqFinite('pwmA', pwmA);
@@ -848,6 +936,7 @@ export class CommandArbiter {
   }
 
   private flushP2(): void {
+    if (this.authority !== 'local') return; // defence in depth: nothing buffered can leak in observe_only
     const gen = this.p2Gen;
     for (const key of [...this.p2.keys()]) {
       // Re-checked per entry: a re-entrant emergencyStop()/disarm during sendLine() invalidates the flush.
@@ -888,6 +977,7 @@ export class CommandArbiter {
     axis?: CalAxis,
     point?: number,
   ): Promise<CalOutcome> {
+    this.requireLocal();
     reqNodeId(id);
     this.requireConnected();
     const key = `${id}:${cmd}`;
@@ -895,7 +985,7 @@ export class CommandArbiter {
     return new Promise<CalOutcome>((resolve) => {
       const pc: PendingCal = {
         id, cmd, axis, point, timer: null, resolve,
-        abort: new AbortController(), wireStarted: this.transport.kind !== 'serial',
+        abort: new AbortController(), wireStarted: this.transport.kind === 'mock',
       };
       pc.timer = setTimeout(() => this.resolveCal(pc, 'TIMEOUT'), timeoutMs);
       this.cals.set(key, pc);
@@ -963,11 +1053,13 @@ export class CommandArbiter {
 
   /** Confirms ONLY on @CAL cmd=EXIT status=CAL_OK. */
   calExit(id: NodeId): Promise<CalOutcome> {
+    this.requireLocal();
     if (this.jog?.id === id || this.jogPendingId === id) this.stopJogLocal();
     return this.submitCal(id, 'EXIT', `CAL EXIT ${id}`, TIMING.CAL_TIMEOUT_MS);
   }
 
   calNudge(id: NodeId, axis: CalAxis, pwm: number, ms: number): Promise<CalOutcome> {
+    this.requireLocal();
     reqAxis(axis);
     reqIntRange('pwm', pwm, -450, 450);
     if (pwm === 0) throw new ArbiterError('INVALID_ARGUMENT', 'NUDGE pwm must not be 0');
@@ -999,6 +1091,7 @@ export class CommandArbiter {
 
   /** Starts (or retargets) a jog; re-sends every 70 ms until stopJog(). pwm 0 is treated as a release. */
   async startJog(id: NodeId, axis: CalAxis, pwm: number): Promise<void> {
+    this.requireLocal();
     reqNodeId(id);
     reqAxis(axis);
     reqIntRange('pwm', pwm, -450, 450);
@@ -1122,6 +1215,7 @@ export class CommandArbiter {
 
   /** SGZERO, wait for ACK, then SAVE, wait for ACK. Only SAVE ACK means persisted to NVS. */
   sgzeroAndSave(id: NodeId, deg: number): Promise<SgResult> {
+    this.requireLocal();
     reqNodeId(id);
     reqFinite('deg', deg);
     if (deg < -45 || deg > 45) throw new ArbiterError('INVALID_ARGUMENT', 'SGZERO must be -45..45 degrees');
@@ -1184,13 +1278,13 @@ export class CommandArbiter {
   }
 
   /** Abandons the pending sequence (STOP, disconnect, target change). No SAVE is sent afterwards. */
-  private cancelSg(): void {
+  private cancelSg(reason?: string): void {
     const sg = this.sg;
     if (!sg) return;
     // Without a STOP the abandoned command is still live on the hub: hold the slot until its reply drains.
     if (sg.current && !sg.current.done) {
       this.finishTune(sg.current, 'PURGED', 'host', undefined, undefined, !this.resetting);
     }
-    this.endSg(sg, 'CANCELLED');
+    this.endSg(sg, 'CANCELLED', reason);
   }
 }

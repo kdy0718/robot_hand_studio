@@ -4,6 +4,7 @@ import {
   validateOutgoingLine,
   type ITransport,
   type SendOptions,
+  type TransportCapabilities,
   type Unsubscribe,
 } from './types';
 
@@ -14,7 +15,20 @@ export const SERIAL_OPTIONS = {
   parity: 'none',
 } as const;
 
+export const DEFAULT_BAUD_RATE = 115200;
+export const MIN_BAUD_RATE = 9600;
+export const MAX_BAUD_RATE = 2000000;
+
+function validateBaudRate(baudRate: number): number {
+  if (typeof baudRate !== 'number' || !Number.isInteger(baudRate) || baudRate < MIN_BAUD_RATE || baudRate > MAX_BAUD_RATE) {
+    throw new RangeError(`baudRate must be an integer ${MIN_BAUD_RATE}..${MAX_BAUD_RATE}`);
+  }
+  return baudRate;
+}
+
 export interface WebSerialOptions {
+  /** Serial baud rate: integer 9600..2000000, default 115200. Data bits/stop bits/parity stay 8N1. */
+  baudRate?: number;
   /** Injectable port source (tests). Defaults to navigator.serial.requestPort(). */
   requestPort?: () => Promise<SerialPort>;
 }
@@ -61,6 +75,12 @@ function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
 
 export class WebSerialTransport implements ITransport {
   readonly kind = 'serial' as const;
+  readonly capabilities: TransportCapabilities = Object.freeze({
+    supportsRawSerialConfig: true,
+    supportsExternalBridge: false,
+  });
+  /** Validated baud rate used when the port is opened. */
+  readonly baudRate: number;
 
   private port: SerialPort | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -77,7 +97,9 @@ export class WebSerialTransport implements ITransport {
   private readonly lineCbs = new Set<(line: string) => void>();
   private readonly stateCbs = new Set<(connected: boolean) => void>();
 
-  constructor(private readonly options: WebSerialOptions = {}) {}
+  constructor(private readonly options: WebSerialOptions = {}) {
+    this.baudRate = validateBaudRate(options.baudRate ?? DEFAULT_BAUD_RATE);
+  }
 
   isConnected(): boolean {
     return this.connected;
@@ -113,7 +135,7 @@ export class WebSerialTransport implements ITransport {
     }
     const port = await requestPort();
     if (this.disconnectRequested) throw new Error('Connection aborted');
-    await port.open({ ...SERIAL_OPTIONS });
+    await port.open({ ...SERIAL_OPTIONS, baudRate: this.baudRate });
 
     let streams: {
       writer: WritableStreamDefaultWriter<Uint8Array>;

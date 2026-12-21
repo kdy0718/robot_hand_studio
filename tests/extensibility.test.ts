@@ -1,0 +1,822 @@
+// Stage 2.5 (v1.0.0_s2_5) extensibility boundaries: transport kinds/baud rate, arbiter cadence + control authority,
+// isolated aux sensor store, profile schema versioning / coordinate frame / wrist slot.
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AuxSensorStore, type AuxSensorInput } from '../src/core/auxSensorStore';
+import { cloneProfile, parseHandProfile, ProfileValidationError } from '../src/core/profileSchema';
+import { ArbiterError, CommandArbiter, type ArbiterOptions, type SgResult } from '../src/protocol/arbiter';
+import { MockHandTransport } from '../src/transport/mockHand';
+import {
+  DEFAULT_TRANSPORT_CAPABILITIES,
+  getTransportCapabilities,
+  type ITransport,
+  type SendOptions,
+  type TransportKind,
+} from '../src/transport/types';
+import { MAX_BAUD_RATE, MIN_BAUD_RATE, WebSerialTransport } from '../src/transport/webSerial';
+import { loadProfileFile, readProfileJson } from './helpers';
+
+type Json = Record<string, any>;
+const rawProfile = (name: string): Json => structuredClone(readProfileJson(name)) as Json;
+
+// ---- transport -------------------------------------------------------------------------------------------
+
+function fakePort(): { port: SerialPort; open: ReturnType<typeof vi.fn>; setSignals: ReturnType<typeof vi.fn> } {
+  const open = vi.fn(async () => {});
+  const setSignals = vi.fn(async () => {});
+  const close = vi.fn(async () => {});
+  const readable = new ReadableStream<Uint8Array>({ start() {} });
+  const writable = new WritableStream<Uint8Array>({ write() {} });
+  return { port: { open, setSignals, close, readable, writable } as unknown as SerialPort, open, setSignals };
+}
+
+/** Minimal 'websocket'-kind transport double (no capabilities declared). */
+class WsStub implements ITransport {
+  readonly kind: TransportKind = 'websocket';
+  readonly sent: string[] = [];
+  private connected = false;
+  private readonly lineCbs = new Set<(l: string) => void>();
+  private readonly stateCbs = new Set<(c: boolean) => void>();
+  isConnected(): boolean {
+    return this.connected;
+  }
+  async connect(): Promise<void> {
+    this.connected = true;
+    for (const cb of [...this.stateCbs]) cb(true);
+  }
+  async disconnect(): Promise<void> {
+    this.connected = false;
+    for (const cb of [...this.stateCbs]) cb(false);
+  }
+  async sendLine(line: string, options?: SendOptions): Promise<void> {
+    options?.onWriteStart?.();
+    this.sent.push(line);
+  }
+  onLine(cb: (l: string) => void): () => void {
+    this.lineCbs.add(cb);
+    return () => this.lineCbs.delete(cb);
+  }
+  onStateChange(cb: (c: boolean) => void): () => void {
+    this.stateCbs.add(cb);
+    return () => this.stateCbs.delete(cb);
+  }
+  emit(line: string): void {
+    for (const cb of [...this.lineCbs]) cb(line);
+  }
+}
+
+/** Link that can drop without notifying (isConnected() false, writes reject) or fail writes while connected. */
+class DropStub extends WsStub {
+  dropped = false;
+  failWrites = false;
+  override isConnected(): boolean {
+    return !this.dropped && super.isConnected();
+  }
+  override async sendLine(line: string, options?: SendOptions): Promise<void> {
+    if (this.dropped) throw new Error('Transport is not connected');
+    if (this.failWrites) throw new Error('write boom');
+    return super.sendLine(line, options);
+  }
+}
+
+
+describe('transport extensibility', () => {
+  it("TransportKind accepts 'websocket' and an undeclared capability set falls back to frozen defaults", () => {
+    const ws = new WsStub();
+    expect(ws.kind).toBe('websocket');
+    expect(getTransportCapabilities(ws)).toBe(DEFAULT_TRANSPORT_CAPABILITIES);
+    expect(DEFAULT_TRANSPORT_CAPABILITIES).toEqual({ supportsRawSerialConfig: false, supportsExternalBridge: false });
+    expect(Object.isFrozen(DEFAULT_TRANSPORT_CAPABILITIES)).toBe(true);
+    // Existing transports keep working without declaring anything new.
+    expect(new MockHandTransport({ autoStep: false }).kind).toBe('mock');
+    expect(getTransportCapabilities(new MockHandTransport({ autoStep: false }))).toBe(DEFAULT_TRANSPORT_CAPABILITIES);
+  });
+
+  it('WebSerialTransport defaults to 115200 and declares serial capabilities', async () => {
+    const f = fakePort();
+    const t = new WebSerialTransport({ requestPort: async () => f.port });
+    expect(t.baudRate).toBe(115200);
+    expect(t.kind).toBe('serial');
+    expect(t.capabilities).toEqual({ supportsRawSerialConfig: true, supportsExternalBridge: false });
+    expect(getTransportCapabilities(t).supportsRawSerialConfig).toBe(true);
+    await t.connect();
+    expect(f.open).toHaveBeenCalledWith({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: 'none' });
+    expect(f.setSignals).toHaveBeenCalledWith({ dataTerminalReady: true, requestToSend: false });
+    await t.disconnect();
+  });
+
+  it('WebSerialTransport opens with a custom baud rate and keeps 8N1 + DTR/RTS signalling', async () => {
+    const f = fakePort();
+    const t = new WebSerialTransport({ requestPort: async () => f.port, baudRate: 921600 });
+    expect(t.baudRate).toBe(921600);
+    await t.connect();
+    expect(f.open).toHaveBeenCalledWith({ baudRate: 921600, dataBits: 8, stopBits: 1, parity: 'none' });
+    expect(f.setSignals).toHaveBeenCalledWith({ dataTerminalReady: true, requestToSend: false });
+    await expect(t.sendLine('A'.repeat(128))).rejects.toThrow(/Invalid outgoing line/); // 127-byte guard intact
+    await t.disconnect();
+  });
+
+  it('accepts the baud rate boundaries and rejects everything else with RangeError', () => {
+    expect(new WebSerialTransport({ baudRate: MIN_BAUD_RATE }).baudRate).toBe(9600);
+    expect(new WebSerialTransport({ baudRate: MAX_BAUD_RATE }).baudRate).toBe(2000000);
+    for (const bad of [0, -9600, 9599, 2000001, 115200.5, Number.NaN, Infinity, -Infinity, '115200' as unknown as number]) {
+      expect(() => new WebSerialTransport({ baudRate: bad }), String(bad)).toThrow(RangeError);
+    }
+  });
+});
+
+// ---- arbiter helpers -------------------------------------------------------------------------------------
+
+async function rig(opts: ArbiterOptions = {}) {
+  const mock = new MockHandTransport({ autoStep: false });
+  const arb = new CommandArbiter(mock, opts);
+  const advance = async (ms: number): Promise<void> => {
+    for (let t = 0; t < ms; t += 10) {
+      mock.step(10);
+      await vi.advanceTimersByTimeAsync(10);
+    }
+  };
+  await arb.connect();
+  await advance(150); // TELEM ALL answered: nodes 1..3 are known online
+  return { mock, arb, advance };
+}
+type Rig = Awaited<ReturnType<typeof rig>>;
+
+const sent = (r: Rig, prefix: string): string[] => r.mock.hostLines.filter((l) => l.startsWith(prefix));
+
+function errCode(e: unknown): string {
+  return e instanceof ArbiterError ? e.code : `OTHER:${String(e)}`;
+}
+
+/** Runs `fn`; returns the ArbiterError code if it throws synchronously or returns a promise that rejects. */
+async function codeOf(fn: () => unknown): Promise<string | undefined> {
+  let code: string | undefined;
+  try {
+    const r = fn();
+    if (r instanceof Promise) r.then(undefined, (e: unknown) => (code = errCode(e)));
+  } catch (e) {
+    return errCode(e);
+  }
+  await vi.advanceTimersByTimeAsync(0);
+  return code;
+}
+
+function track<T>(p: Promise<T>): { done: boolean; value: T | undefined } {
+  const s: { done: boolean; value: T | undefined } = { done: false, value: undefined };
+  void p.then((v) => {
+    s.done = true;
+    s.value = v;
+  });
+  return s;
+}
+
+const TUNE_ACK = (id: number, cmd: string, txn = 1): string => `@TUNE id=${id} cmd=${cmd} txn=${txn} result=ACK`;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('arbiter posFlushIntervalMs', () => {
+  it('defaults to 100 ms (10 Hz) and exposes the value', async () => {
+    const r = await rig();
+    expect(r.arb.getPosFlushIntervalMs()).toBe(100);
+    r.arb.armMotion();
+    r.arb.pos(1, 0, 10, 20);
+    await vi.advanceTimersByTimeAsync(90);
+    expect(sent(r, 'POS')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent(r, 'POS')).toEqual(['POS 1 0 10 20']);
+  });
+
+  it('flushes at a custom 20 ms (50 Hz) cadence and still coalesces to the latest value', async () => {
+    const r = await rig({ posFlushIntervalMs: 20 });
+    expect(r.arb.getPosFlushIntervalMs()).toBe(20);
+    r.arb.armMotion();
+    for (let i = 1; i <= 5; i++) r.arb.pos(1, 0, i, i);
+    await vi.advanceTimersByTimeAsync(19);
+    expect(sent(r, 'POS')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent(r, 'POS')).toEqual(['POS 1 0 5 5']);
+    r.arb.pos(1, 0, 30, 30);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(sent(r, 'POS')).toEqual(['POS 1 0 5 5', 'POS 1 0 30 30']);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent(r, 'POS')).toHaveLength(2); // nothing new buffered, nothing re-sent
+  });
+
+  it('accepts the 10 and 1000 ms boundaries', () => {
+    const mk = (ms: number): number =>
+      new CommandArbiter(new MockHandTransport({ autoStep: false }), { posFlushIntervalMs: ms }).getPosFlushIntervalMs();
+    expect(mk(10)).toBe(10);
+    expect(mk(1000)).toBe(1000);
+  });
+
+  it('rejects invalid intervals with INVALID_ARGUMENT and leaves no transport subscription behind', () => {
+    for (const bad of [0, 9, 1001, -20, 20.5, Number.NaN, Infinity, '20' as unknown as number]) {
+      const t = new MockHandTransport({ autoStep: false });
+      const lineSub = vi.spyOn(t, 'onLine');
+      let code: string | undefined;
+      try {
+        new CommandArbiter(t, { posFlushIntervalMs: bad });
+      } catch (e) {
+        code = errCode(e);
+      }
+      expect(code, String(bad)).toBe('INVALID_ARGUMENT');
+      expect(lineSub).not.toHaveBeenCalled();
+    }
+  });
+});
+
+describe("arbiter control authority: 'observe_only' blocking", () => {
+  it("defaults to 'local', is idempotent, notifies once per change, and isolates listener errors", async () => {
+    const r = await rig();
+    expect(r.arb.getControlAuthority()).toBe('local');
+    const events: string[] = [];
+    r.arb.onControlAuthorityChange(() => {
+      throw new Error('bad listener');
+    });
+    const off = r.arb.onControlAuthorityChange((a) => events.push(a));
+    r.arb.setControlAuthority('local'); // unchanged: no event
+    r.arb.setControlAuthority('observe_only');
+    r.arb.setControlAuthority('observe_only'); // unchanged: no event
+    expect(events).toEqual(['observe_only']);
+    r.arb.setControlAuthority('local');
+    expect(events).toEqual(['observe_only', 'local']);
+    off();
+    r.arb.setControlAuthority('observe_only');
+    expect(events).toEqual(['observe_only', 'local']);
+    expect(() => r.arb.setControlAuthority('bogus' as never)).toThrow(ArbiterError);
+  });
+
+  it('blocks POS/RAW/arm/MODE PID|RAW/tunes/CAL/jog/raw motion locally without touching the transport', async () => {
+    const r = await rig();
+    r.arb.setControlAuthority('observe_only');
+    const before = r.mock.hostLines.length;
+    const attempts: Array<[string, () => unknown]> = [
+      ['armMotion', () => r.arb.armMotion()],
+      ['pos', () => r.arb.pos(1, 0, 10, 10)],
+      ['raw', () => r.arb.raw(1, 10, 10)],
+      ['MODE PID', () => r.arb.setMode(1, 'PID')],
+      ['MODE RAW', () => r.arb.setMode('ALL', 'RAW')],
+      ['pid', () => r.arb.pid(1, 'A', 1, 2, 3)],
+      ['pwm', () => r.arb.pwm(1, 'A', 10, 500)],
+      ['lim', () => r.arb.lim(1, 'A', 5, 100)],
+      ['stall', () => r.arb.stall(1, 'A', 300, 100)],
+      ['dir', () => r.arb.dir(1, 'A', 1, 1)],
+      ['clrstall', () => r.arb.clrstall(1, 'A')],
+      ['save', () => r.arb.save(1)],
+      ['sgzeroAndSave', () => r.arb.sgzeroAndSave(1, 5)],
+      ['calEnter', () => r.arb.calEnter(1, 'A')],
+      ['calExit', () => r.arb.calExit(1)],
+      ['calNudge', () => r.arb.calNudge(1, 'A', 100, 50)],
+      ['calCap', () => r.arb.calCap(1, 'A', 0)],
+      ['calSave', () => r.arb.calSave(1, 'A')],
+      ['startJog', () => r.arb.startJog(1, 'A', 100)],
+      ['sendRaw POS', () => r.arb.sendRaw('POS 1 0 1 1')],
+      ['sendRaw MODE', () => r.arb.sendRaw('MODE 1 PID')],
+      ['sendRaw unknown', () => r.arb.sendRaw('FOO')],
+    ];
+    for (const [name, fn] of attempts) expect(await codeOf(fn), name).toBe('OBSERVE_ONLY');
+    expect(r.arb.getArmState()).toBe('DISARMED');
+    expect(r.mock.hostLines).toHaveLength(before);
+    await r.advance(300);
+    expect(r.mock.hostLines).toHaveLength(before);
+  });
+
+  it('keeps read-only monitoring and fail-safe stop actions allowed', async () => {
+    const r = await rig();
+    r.arb.setControlAuthority('observe_only');
+    await r.arb.requestTelem('ALL');
+    await r.arb.requestStatus();
+    await r.arb.setMode(1, 'IDLE'); // only stops motion
+    await r.arb.stopJog(); // no jog active: no-op, never throws
+    expect(r.mock.hostLines.slice(-3)).toEqual(['TELEM ALL', 'STATUS', 'MODE 1 IDLE']);
+  });
+
+  it('sendRaw allows only exact read-only TELEM/STATUS/HELP/? forms (trimmed, case-insensitive)', async () => {
+    const r = await rig();
+    r.arb.setControlAuthority('observe_only');
+    const okLines = ['TELEM ALL', '  telem   off ', 'TELEM 3', 'status', 'HELP', '?', '\tstatus\t'];
+    for (const ok of okLines) expect(await codeOf(() => r.arb.sendRaw(ok)), ok).toBeUndefined();
+    const noLines = ['STATUS 1', 'TELEM 100', 'TELEM', 'TELEM ALL x', 'TELEM 6', 'TELEM 0', 'HELP POS', '? x', 'STOP', 'STOP 1', ''];
+    for (const no of noLines) expect(await codeOf(() => r.arb.sendRaw(no)), no).toBe('OBSERVE_ONLY');
+    expect(await codeOf(() => r.arb.sendRaw('WIFI x'))).toBe('ADMIN_BLOCKED'); // admin verbs stay refused regardless
+    expect(r.mock.hostLines.slice(-7)).toEqual(okLines);
+  });
+});
+
+describe("arbiter control authority: switching to 'observe_only'", () => {
+  it('clears buffered POS so nothing leaks, and notifies DISARMED once', async () => {
+    const r = await rig();
+    const arms: string[] = [];
+    r.arb.onArmStateChange((s) => arms.push(s));
+    r.arb.armMotion();
+    r.arb.pos(1, 0, 40, 50);
+    r.arb.raw(2, 100, 100);
+    r.arb.setControlAuthority('observe_only');
+    expect(r.arb.getArmState()).toBe('DISARMED');
+    expect(arms).toEqual(['ARMED', 'DISARMED']);
+    await r.advance(500);
+    expect(sent(r, 'POS')).toEqual([]);
+    expect(sent(r, 'RAW')).toEqual([]);
+  });
+
+  it('stops an active CAL JOG with pwm 0 and the jog stream ends', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    const enter = track(r.arb.calEnter(1, 'A'));
+    await r.advance(200);
+    expect(enter.value?.ok).toBe(true);
+    await r.arb.startJog(1, 'A', 120);
+    expect(r.arb.isJogActive()).toBe(true);
+    r.arb.setControlAuthority('observe_only');
+    expect(r.arb.isJogActive()).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(r, 'CAL JOG').at(-1)).toBe('CAL JOG 1 A 0');
+    const count = sent(r, 'CAL JOG').length;
+    await r.advance(400);
+    expect(sent(r, 'CAL JOG')).toHaveLength(count); // no further jog frames
+  });
+
+  it('never rejects unhandled when the jog release fails (write error or dropped link)', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown): void => void unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // (a) write failure while still connected: reported through onError
+      const r = await rig();
+      const errors: Error[] = [];
+      r.arb.onError((e) => errors.push(e));
+      r.arb.armMotion();
+      void r.arb.calEnter(1, 'A');
+      await r.advance(200);
+      await r.arb.startJog(1, 'A', 100);
+      r.mock.setFailNextWrite(new Error('release boom'));
+      r.arb.setControlAuthority('observe_only');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errors.map((e) => e.message)).toEqual(['release boom']);
+
+      // (b) the link is gone: the failure is expected and silently ignored
+      const d = new DropStub();
+      const arb = new CommandArbiter(d);
+      const errs: Error[] = [];
+      arb.onError((e) => errs.push(e));
+      await arb.connect();
+      arb.armMotion();
+      await arb.startJog(1, 'A', 100);
+      d.dropped = true;
+      arb.setControlAuthority('observe_only');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errs).toEqual([]);
+      expect(arb.getControlAuthority()).toBe('observe_only');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('settles a pending sgzeroAndSave as CANCELLED/OBSERVE_ONLY and never sends SAVE', async () => {
+    const t = new WsStub();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sent).toContain('SGZERO 1 5');
+    t.emit(TUNE_ACK(1, 'SGZERO', 7));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sent).toContain('SAVE 1'); // stage 2 is now on the wire (nothing left to cancel before this point)
+    arb.setControlAuthority('observe_only');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sg.done).toBe(true);
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', reason: 'OBSERVE_ONLY', persisted: false, ramOnly: true });
+    expect(arb.hasPendingSgSave()).toBe(false);
+  });
+
+  it('cancels SGZERO before it is acknowledged: promise settles and SAVE is never sent', async () => {
+    const t = new WsStub();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
+    await vi.advanceTimersByTimeAsync(0);
+    arb.setControlAuthority('observe_only');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sg.value).toMatchObject({ outcome: 'CANCELLED', reason: 'OBSERVE_ONLY', persisted: false, ramOnly: false });
+    t.emit(TUNE_ACK(1, 'SGZERO', 7)); // the late reply drains the slot, it must not trigger SAVE
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(t.sent.filter((l) => l.startsWith('SAVE'))).toEqual([]);
+  });
+
+  it('purges tunes that are queued but unsent (PURGED) and leaves the in-flight one alone', async () => {
+    const t = new WsStub();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    const a = track(arb.pid(1, 'A', 1, 2, 3)); // in flight
+    const b = track(arb.lim(1, 'A', 5, 100)); // queued behind it
+    const c = track(arb.pwm(1, 'A', 10, 500)); // queued behind it
+    await vi.advanceTimersByTimeAsync(0);
+    arb.setControlAuthority('observe_only');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.value).toMatchObject({ result: 'PURGED', source: 'host', confirmed: false });
+    expect(c.value).toMatchObject({ result: 'PURGED', source: 'host', confirmed: false });
+    expect(a.done).toBe(false); // already on the wire: it still resolves from the hub / its own timeout
+    t.emit(TUNE_ACK(1, 'PID', 3));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.value).toMatchObject({ result: 'ACK', confirmed: true });
+    expect(t.sent.filter((l) => /^(LIM|PWM)/.test(l))).toEqual([]);
+  });
+});
+
+describe("arbiter control authority: P0 E-STOP and return to 'local'", () => {
+  it("emergencyStop() stays permitted in 'observe_only' and is confirmed only by @TUNE STOP ACK", async () => {
+    const r = await rig();
+    r.arb.setControlAuthority('observe_only');
+    const stop = track(r.arb.emergencyStop());
+    expect(r.mock.hostLines.at(-1)).toBe('STOP'); // written immediately, never gated by authority
+    expect(stop.done).toBe(false); // a written STOP is not a confirmation
+    await r.advance(100);
+    expect(stop.done).toBe(true);
+    expect(stop.value).toMatchObject({ target: 'ALL', confirmed: true, outcome: 'ACK', expected: [1, 2, 3] });
+    expect(stop.value?.nodes).toEqual({ 1: 'ACK', 2: 'ACK', 3: 'ACK' });
+    expect(r.arb.getControlAuthority()).toBe('observe_only'); // E-STOP does not change authority
+  });
+
+  it("a targeted emergencyStop(2) also works in 'observe_only'", async () => {
+    const r = await rig();
+    r.arb.setControlAuthority('observe_only');
+    const stop = track(r.arb.emergencyStop(2));
+    expect(r.mock.hostLines.at(-1)).toBe('STOP 2');
+    await r.advance(100);
+    expect(stop.value).toMatchObject({ target: 2, confirmed: true, outcome: 'ACK' });
+  });
+
+  it('E-STOP preempts a pending tune queue while observing and still needs the ACK', async () => {
+    const t = new WsStub();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
+    void arb.pid(1, 'A', 1, 2, 3);
+    arb.setControlAuthority('observe_only');
+    const stop = track(arb.emergencyStop());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sent.at(-1)).toBe('STOP');
+    expect(stop.done).toBe(false);
+    t.emit('@TUNE id=1 cmd=STOP txn=9 result=ACK');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stop.value).toMatchObject({ confirmed: true, outcome: 'ACK' });
+  });
+
+  it("returns to 'local' DISARMED without replaying anything, and arming works again", async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    r.arb.pos(1, 0, 40, 50); // buffered, not yet flushed
+    r.arb.setControlAuthority('observe_only');
+    r.arb.setControlAuthority('local');
+    expect(r.arb.getArmState()).toBe('DISARMED');
+    expect(await codeOf(() => r.arb.pos(1, 0, 40, 50))).toBe('DISARMED');
+    await r.advance(500);
+    expect(sent(r, 'POS')).toEqual([]);
+    r.arb.armMotion();
+    await r.advance(300);
+    expect(sent(r, 'POS')).toEqual([]); // still nothing replayed after re-arming
+    r.arb.pos(1, 0, 1, 2);
+    await r.advance(100);
+    expect(sent(r, 'POS')).toEqual(['POS 1 0 1 2']);
+  });
+
+  it('a reconnect always starts DISARMED and does not change the authority', async () => {
+    const r = await rig();
+    r.arb.armMotion();
+    r.arb.setControlAuthority('observe_only');
+    await r.arb.disconnect();
+    await r.arb.connect();
+    expect(r.arb.getArmState()).toBe('DISARMED');
+    expect(r.arb.getControlAuthority()).toBe('observe_only');
+  });
+
+  it("a 'websocket' transport counts a tune as on the wire only once its write starts (not like 'mock')", async () => {
+    class DeferredWs extends WsStub {
+      starts: Array<() => void> = [];
+      override async sendLine(line: string, options?: SendOptions): Promise<void> {
+        this.sent.push(line);
+        if (options?.onWriteStart) this.starts.push(options.onWriteStart);
+      }
+    }
+    const t = new DeferredWs();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    const p = track(arb.pid(1, 'A', 1, 2, 3));
+    await vi.advanceTimersByTimeAsync(0);
+    t.emit(TUNE_ACK(1, 'PID', 4)); // the hub cannot be answering a frame that has not started writing
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.done).toBe(false);
+    for (const s of t.starts.splice(0)) s();
+    t.emit(TUNE_ACK(1, 'PID', 4));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(p.value).toMatchObject({ result: 'ACK', confirmed: true });
+  });
+});
+
+// ---- AuxSensorStore --------------------------------------------------------------------------------------
+
+function makeAux(opts: { max?: number; start?: number } = {}) {
+  const clock = { t: opts.start ?? 1000 };
+  const store = new AuxSensorStore({ maxSamplesPerChannel: opts.max, now: () => clock.t });
+  return { store, clock };
+}
+
+const tactile = (over: Partial<AuxSensorInput> = {}): AuxSensorInput => ({
+  channelId: 'tactile.f1.tip',
+  source: 'tactile_mcu',
+  values: [1, 2, 3],
+  ...over,
+});
+
+describe('AuxSensorStore', () => {
+  it('rejects invalid constructor capacities', () => {
+    for (const bad of [0, -1, 1.5, Number.NaN, Infinity, '5' as unknown as number]) {
+      expect(() => new AuxSensorStore({ maxSamplesPerChannel: bad }), String(bad)).toThrow(RangeError);
+    }
+  });
+
+  it('validates channelId, values, nodeId and optional fields', () => {
+    const { store } = makeAux();
+    const rejects: Array<[string, AuxSensorInput]> = [
+      ['empty channelId', tactile({ channelId: '' })],
+      ['blank channelId', tactile({ channelId: '   ' })],
+      ['non-string channelId', tactile({ channelId: 5 as unknown as string })],
+      ['unknown source', tactile({ source: 'lidar' as never })],
+      ['empty values', tactile({ values: [] })],
+      ['NaN value', tactile({ values: [1, Number.NaN] })],
+      ['Infinity value', tactile({ values: [Infinity] })],
+      ['string value', tactile({ values: ['1' as unknown as number] })],
+      ['sparse values', tactile({ values: new Array(2) as number[] })],
+      ['nodeId 0', tactile({ nodeId: 0 })],
+      ['nodeId 6', tactile({ nodeId: 6 })],
+      ['nodeId 1.5', tactile({ nodeId: 1.5 })],
+      ['nodeId NaN', tactile({ nodeId: Number.NaN })],
+      ['NaN deviceTimestampMs', tactile({ deviceTimestampMs: Number.NaN })],
+      ['NaN hostTimestampMs', tactile({ hostTimestampMs: Number.NaN })],
+      ['empty unit', tactile({ unit: ' ' })],
+      ['bad meta value', tactile({ meta: { a: Number.NaN } })],
+      ['object meta value', tactile({ meta: { a: {} as unknown as string } })],
+    ];
+    for (const [name, sample] of rejects) expect(() => store.ingest(sample), name).toThrow(RangeError);
+    expect(() => store.ingest(null as unknown as AuxSensorInput)).toThrow(TypeError);
+    expect(store.listChannels()).toEqual([]); // nothing was registered by a failed ingest
+    for (const id of [1, 2, 3, 4, 5]) expect(() => store.ingest(tactile({ nodeId: id, channelId: `n${id}` }))).not.toThrow();
+  });
+
+  it('stamps hostTimestampMs from now(), monotonically, and trims the channelId', () => {
+    const { store, clock } = makeAux({ start: 1000 });
+    expect(store.ingest(tactile({ channelId: '  tactile.f1.tip  ' })).hostTimestampMs).toBe(1000);
+    clock.t = 1500;
+    expect(store.ingest(tactile()).hostTimestampMs).toBe(1500);
+    clock.t = 1200; // clock stepped backwards: the auto stamp must not
+    const back = store.ingest(tactile());
+    expect(back.hostTimestampMs).toBe(1500);
+    expect(back.channelId).toBe('tactile.f1.tip');
+    clock.t = 1600;
+    expect(store.ingest(tactile()).hostTimestampMs).toBe(1600);
+    const stamps = store.getHistory('tactile.f1.tip').map((s) => s.hostTimestampMs);
+    expect(stamps).toEqual([...stamps].sort((a, b) => a - b));
+  });
+
+  it('keeps an explicit hostTimestampMs verbatim and it never moves the auto-stamp watermark', () => {
+    const { store, clock } = makeAux({ start: 1000 });
+    expect(store.ingest(tactile({ hostTimestampMs: 5 })).hostTimestampMs).toBe(5);
+    expect(store.ingest(tactile({ hostTimestampMs: 99999 })).hostTimestampMs).toBe(99999);
+    expect(store.ingest(tactile({ hostTimestampMs: -3 })).hostTimestampMs).toBe(-3);
+    expect(store.ingest(tactile()).hostTimestampMs).toBe(clock.t); // not clamped up to 99999
+  });
+
+  it('evicts the oldest sample from a bounded ring buffer per channel', () => {
+    const { store } = makeAux({ max: 3 });
+    for (let i = 1; i <= 5; i++) store.ingest(tactile({ values: [i], hostTimestampMs: i }));
+    store.ingest(tactile({ channelId: 'other', source: 'custom', values: [9], hostTimestampMs: 1 }));
+    expect(store.getHistory('tactile.f1.tip').map((s) => s.values[0])).toEqual([3, 4, 5]);
+    expect(store.getLatest('tactile.f1.tip')?.values).toEqual([5]);
+    expect(store.getHistory('other')).toHaveLength(1); // capacity is per channel
+  });
+
+  it('getHistory honours limit: newest N, 0 -> empty frozen array, invalid -> RangeError', () => {
+    const { store } = makeAux({ max: 4 });
+    for (let i = 1; i <= 6; i++) store.ingest(tactile({ values: [i], hostTimestampMs: i }));
+    expect(store.getHistory('tactile.f1.tip', 2).map((s) => s.values[0])).toEqual([5, 6]);
+    expect(store.getHistory('tactile.f1.tip', 100)).toHaveLength(4);
+    expect(store.getHistory('tactile.f1.tip', undefined)).toHaveLength(4);
+    const zero = store.getHistory('tactile.f1.tip', 0);
+    expect(zero).toEqual([]);
+    expect(Object.isFrozen(zero)).toBe(true);
+    for (const bad of [-1, 1.5, Number.NaN, Infinity, '2' as unknown as number]) {
+      expect(() => store.getHistory('tactile.f1.tip', bad), String(bad)).toThrow(RangeError);
+    }
+    expect(store.getHistory('missing')).toEqual([]);
+    expect(store.getHistory('missing', 0)).toEqual([]);
+    expect(store.getLatest('missing')).toBeUndefined();
+    expect(store.getLatest('   ')).toBeUndefined();
+    expect(Object.isFrozen(store.getHistory('tactile.f1.tip'))).toBe(true);
+  });
+
+  it('normalises channelId.trim() in getLatest, getHistory and clear', () => {
+    const { store } = makeAux();
+    store.ingest(tactile());
+    expect(store.getLatest('  tactile.f1.tip ')?.channelId).toBe('tactile.f1.tip');
+    expect(store.getHistory('\ttactile.f1.tip\n')).toHaveLength(1);
+    store.clear('  tactile.f1.tip  ');
+    expect(store.getLatest('tactile.f1.tip')).toBeUndefined();
+    expect(() => store.clear('   ')).not.toThrow();
+  });
+
+  it('filters channels by source and nodeId (sorted, combinable)', () => {
+    const { store } = makeAux();
+    store.ingest(tactile({ channelId: 'tactile.f2.tip', nodeId: 2 }));
+    store.ingest(tactile({ channelId: 'tactile.f1.tip', nodeId: 1 }));
+    store.ingest({ channelId: 'cam.main', source: 'vision', values: [0] });
+    store.ingest({ channelId: 'vr.hand', source: 'vr', nodeId: 2, values: [0] });
+    expect(store.listChannels()).toEqual(['cam.main', 'tactile.f1.tip', 'tactile.f2.tip', 'vr.hand']);
+    expect(store.listChannels({ source: 'tactile_mcu' })).toEqual(['tactile.f1.tip', 'tactile.f2.tip']);
+    expect(store.listChannels({ nodeId: 2 })).toEqual(['tactile.f2.tip', 'vr.hand']);
+    expect(store.listChannels({ source: 'vr', nodeId: 2 })).toEqual(['vr.hand']);
+    expect(store.listChannels({ source: 'custom' })).toEqual([]);
+    expect(store.listChannels({ nodeId: 5 })).toEqual([]);
+  });
+
+  it('stores defensive, frozen copies isolated from caller mutation', () => {
+    const { store } = makeAux();
+    const values = [1, 2, 3];
+    const meta: Record<string, string | number | boolean> = { gain: 2 };
+    const stored = store.ingest(tactile({ values, meta, unit: 'kPa' }));
+    values[0] = 999;
+    meta.gain = 999;
+    values.push(4);
+    expect(store.getLatest('tactile.f1.tip')?.values).toEqual([1, 2, 3]);
+    expect(store.getLatest('tactile.f1.tip')?.meta).toEqual({ gain: 2 });
+    expect(stored.unit).toBe('kPa');
+    expect(Object.isFrozen(stored)).toBe(true);
+    expect(Object.isFrozen(stored.values)).toBe(true);
+    expect(Object.isFrozen(stored.meta)).toBe(true);
+    expect(() => (stored.values as number[]).push(1)).toThrow(TypeError);
+    const h = store.getHistory('tactile.f1.tip') as unknown[];
+    expect(() => h.push(1)).toThrow(TypeError); // the returned container is frozen too
+  });
+
+  it('rejects a source/nodeId mismatch on an existing channel until clear() resets that lock', () => {
+    const { store } = makeAux();
+    store.ingest(tactile({ nodeId: 1 }));
+    expect(() => store.ingest(tactile({ nodeId: 2 }))).toThrow(RangeError);
+    expect(() => store.ingest(tactile({ nodeId: undefined }))).toThrow(RangeError);
+    expect(() => store.ingest(tactile({ source: 'vision', nodeId: 1 }))).toThrow(RangeError);
+    store.clear('tactile.f1.tip');
+    expect(() => store.ingest(tactile({ source: 'vision', nodeId: 3 }))).not.toThrow();
+    expect(store.listChannels({ source: 'vision', nodeId: 3 })).toEqual(['tactile.f1.tip']);
+    store.clear(); // clear-all resets every lock as well
+    expect(store.listChannels()).toEqual([]);
+    expect(() => store.ingest(tactile({ source: 'custom' }))).not.toThrow();
+  });
+
+  it('subscribe delivers each stored sample, unsubscribes cleanly, and isolates faulty listeners', () => {
+    const { store } = makeAux();
+    const got: number[] = [];
+    store.subscribe(() => {
+      throw new Error('bad listener');
+    });
+    const off = store.subscribe((s) => got.push(s.values[0]));
+    store.ingest(tactile({ values: [1] }));
+    store.ingest(tactile({ values: [2] }));
+    off();
+    off(); // double unsubscribe is harmless
+    store.ingest(tactile({ values: [3] }));
+    expect(got).toEqual([1, 2]);
+    expect(store.getHistory('tactile.f1.tip')).toHaveLength(3); // a throwing listener never blocks ingestion
+  });
+
+  it('is architecturally isolated: auxSensorStore.ts imports nothing from the arbiter, transport or node store', () => {
+    const file = fileURLToPath(new URL('../src/core/auxSensorStore.ts', import.meta.url));
+    const text = readFileSync(file, 'utf8');
+    const codeOnly = text
+      .split(/\r?\n/)
+      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join('\n');
+    const specs = [...codeOnly.matchAll(/(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    expect(specs).toEqual([]); // fully self-contained
+    expect(codeOnly).not.toMatch(/\b(CommandArbiter|ITransport|NodeStore)\b/);
+    expect(codeOnly).not.toMatch(/arbiter|nodeStore|transport/i);
+  });
+});
+
+// ---- profile schema --------------------------------------------------------------------------------------
+
+const wristJoint = (over: Json = {}): Json => ({ name: 'flexion', axis: 'y', sign: 1, minDeg: -60, maxDeg: 60, ...over });
+
+describe('profile schema versioning, coordinate frame and wrist slot', () => {
+  it.each(['3f_human', '3f_sym120'] as const)('built-in %s JSON explicitly declares schemaVersion 1 and rhs_z_up_mm', (name) => {
+    const raw = readProfileJson(name) as Json;
+    expect(raw.schemaVersion).toBe(1);
+    expect(raw.coordinateFrame).toBe('rhs_z_up_mm');
+    const p = loadProfileFile(name);
+    expect(p.schemaVersion).toBe(1);
+    expect(p.coordinateFrame).toBe('rhs_z_up_mm');
+    expect(p.wrist.dof).toBe(0);
+    expect(p.wrist.joints).toBeUndefined();
+  });
+
+  it('keeps the built-in finger dimensions and presets unchanged', () => {
+    const human = loadProfileFile('3f_human');
+    expect(human.fingers.map((f) => f.joints.mcp.lengthMm)).toEqual([32, 40, 44]);
+    expect(human.presets.map((x) => x.id)).toEqual(['open', 'pinch', 'tripod', 'power_grip']);
+    const sym = loadProfileFile('3f_sym120');
+    expect(sym.fingers.map((f) => f.joints.mcp.lengthMm)).toEqual([40, 40, 40]);
+    expect(sym.presets.map((x) => x.id)).toEqual(['open', 'concentric_grip', 'parallel_pinch']);
+  });
+
+  it('defaults schemaVersion and coordinateFrame when omitted (backward compatible)', () => {
+    const r = rawProfile('3f_human');
+    delete r.schemaVersion;
+    delete r.coordinateFrame;
+    const p = parseHandProfile(r);
+    expect(p.schemaVersion).toBe(1);
+    expect(p.coordinateFrame).toBe('rhs_z_up_mm');
+    expect(parseHandProfile(cloneProfile(p)).coordinateFrame).toBe('rhs_z_up_mm'); // round-trips through cloneProfile
+  });
+
+  it('rejects unsupported schemaVersion and unknown coordinateFrame values', () => {
+    for (const v of [0, 2, 1.5, '1', null, Number.NaN, true]) {
+      const r = rawProfile('3f_human');
+      r.schemaVersion = v;
+      expect(() => parseHandProfile(r), String(v)).toThrow(/schemaVersion/);
+    }
+    for (const v of ['lhs_y_up_m', 'rhs_y_up_m', '', 'RHS_Z_UP_MM', 1, null]) {
+      const r = rawProfile('3f_human');
+      r.coordinateFrame = v;
+      expect(() => parseHandProfile(r), String(v)).toThrow(/coordinateFrame/);
+    }
+    const r = rawProfile('3f_sym120');
+    r.schemaVersion = 2;
+    expect(() => parseHandProfile(r)).toThrow(ProfileValidationError);
+  });
+
+  it('accepts dof 0 with omitted or empty wrist.joints', () => {
+    const omitted = rawProfile('3f_human');
+    expect(parseHandProfile(omitted).wrist).toEqual({ offsetMm: [0, 0, 0], rpyDeg: [0, 0, 0], dof: 0 });
+    const empty = rawProfile('3f_human');
+    empty.wrist.joints = [];
+    expect(parseHandProfile(empty).wrist.joints).toBeUndefined();
+  });
+
+  it('accepts dof 1..3 only when wrist.joints matches dof, and keeps the joints', () => {
+    for (const dof of [1, 2, 3]) {
+      const r = rawProfile('3f_human');
+      r.wrist.dof = dof;
+      r.wrist.joints = Array.from({ length: dof }, (_, i) => wristJoint({ name: `j${i}`, offsetFromPrevMm: [0, 0, i] }));
+      const w = parseHandProfile(r).wrist;
+      expect(w.dof).toBe(dof);
+      expect(w.joints).toHaveLength(dof);
+      expect(w.joints?.[dof - 1]).toEqual({
+        name: `j${dof - 1}`, axis: 'y', sign: 1, minDeg: -60, maxDeg: 60, offsetFromPrevMm: [0, 0, dof - 1],
+      });
+    }
+    const r = rawProfile('3f_human');
+    r.wrist.dof = 1;
+    r.wrist.joints = [wristJoint()];
+    expect(parseHandProfile(r).wrist.joints?.[0].offsetFromPrevMm).toBeUndefined();
+  });
+
+  it('rejects mismatched, missing, duplicate, out-of-range and malformed wrist joints', () => {
+    const bad = (mutate: (w: Json) => void, re: RegExp, label: string): void => {
+      const r = rawProfile('3f_human');
+      mutate(r.wrist);
+      expect(() => parseHandProfile(r), label).toThrow(re);
+    };
+    const one = (over: Json): ((w: Json) => void) => (w) => {
+      w.dof = 1;
+      w.joints = [wristJoint(over)];
+    };
+    bad((w) => (w.dof = 1), /dof/, 'dof 1 without joints'); // same style as the Stage 2 assertion
+    bad((w) => ((w.dof = 2), (w.joints = [wristJoint()])), /dof/, 'dof 2 with 1 joint');
+    bad((w) => (w.joints = [wristJoint()]), /dof/, 'dof 0 with 1 joint');
+    bad((w) => ((w.dof = 4), (w.joints = [1, 2, 3, 4].map((i) => wristJoint({ name: `j${i}` })))), /dof/, 'dof 4');
+    bad((w) => (w.dof = -1), /dof/, 'dof -1');
+    bad((w) => (w.dof = 1.5), /dof/, 'dof 1.5');
+    bad((w) => (w.dof = '0'), /dof/, "dof '0'");
+    bad((w) => delete w.dof, /dof/, 'missing dof');
+    bad((w) => (w.joints = 'x'), /wrist\.joints/, 'joints not an array');
+    bad((w) => ((w.dof = 2), (w.joints = [wristJoint(), wristJoint()])), /duplicate joint name/, 'duplicate names');
+    bad(one({ minDeg: 10, maxDeg: 10 }), /minDeg must be < maxDeg/, 'degenerate range');
+    bad(one({ maxDeg: 181 }), /-180\.\.180/, 'range beyond 180');
+    bad(one({ axis: 'w' }), /axis/, 'bad axis');
+    bad(one({ sign: 2 }), /sign/, 'bad sign');
+    bad(one({ name: ' ' }), /name/, 'blank name');
+    bad(one({ minDeg: Number.NaN }), /finite/, 'NaN limit');
+    bad(one({ offsetFromPrevMm: [0, 0] }), /offsetFromPrevMm/, 'bad offset');
+    bad((w) => ((w.dof = 1), (w.joints = [null])), /wrist\.joints\[0\]/, 'null joint');
+    bad((w) => ((w.dof = 1), (w.joints = new Array(1))), /wrist\.joints\[0\]/, 'sparse joints');
+  });
+});
