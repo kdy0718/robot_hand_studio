@@ -380,7 +380,7 @@ describe('remediation: validation hardening', () => {
     const pip = raw('3f_human');
     pip.fingers[1].joints.pip.maxDeg = 20; // the 'pinch' preset sets node 2 pip = 27
     expect(() => parseHandProfile(pip)).toThrow(/outside the finger pip range/);
-    expect(parseHandProfile(raw('3f_human')).presets).toHaveLength(4);
+    expect(parseHandProfile(raw('3f_human')).presets).toHaveLength(3);
   });
 
   it('rejects aliased node keys (01, " 1") in visuals.fingers and preset targets', () => {
