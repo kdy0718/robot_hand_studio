@@ -103,6 +103,7 @@ export class RawCLI {
     });
     cancel.addEventListener('click', () => {
       this.confirmBar.hidden = true;
+      this.say('TELEM OFF cancelled: nothing was sent.');
     });
     this.confirmBar.append(el('span', '', TELEM_OFF_WARNING), confirm, cancel);
     this.confirmBar.hidden = true;
