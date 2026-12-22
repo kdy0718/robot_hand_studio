@@ -142,7 +142,7 @@ describe('PoseEngine', () => {
 
   it('lists and resolves profile presets', () => {
     const e = engine();
-    expect(e.listPresets().map((p) => p.id)).toEqual(['open', 'pinch', 'tripod', 'power_grip']);
+    expect(e.listPresets().map((p) => p.id)).toEqual(['open', 'pinch', 'power_grip']);
     expect(e.getPreset('pinch')![1]).toEqual({ sg90: 71, mcp: 71, pip: 0 });
     expect(e.getPreset('nope')).toBeUndefined();
     expect(e.startPreset('nope')).toBe(false);

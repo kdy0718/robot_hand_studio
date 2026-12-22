@@ -71,7 +71,7 @@ describe('profile JSON validation', () => {
     expect(p.fingers.map((f) => f.nodeId)).toEqual([1, 2, 3]);
     expect(p.fingers[0].role).toBe('thumb');
     expect(p.fingers[1].role).toBe('finger');
-    expect(p.presets.map((x) => x.id)).toEqual(['open', 'pinch', 'tripod', 'power_grip']);
+    expect(p.presets.map((x) => x.id)).toEqual(['open', 'pinch', 'power_grip']);
     for (const f of p.fingers) {
       expect(f.joints.dip.coupling).toEqual({ type: 'four_bar', aMm: 26, r3Mm: 7, r4Mm: 7, q3ZeroDeg: 70, q4ZeroDeg: 30 });
     }

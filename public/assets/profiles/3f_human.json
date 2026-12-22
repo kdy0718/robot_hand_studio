@@ -431,27 +431,6 @@
       }
     },
     {
-      "id": "tripod",
-      "name": "Tripod",
-      "targets": {
-        "1": {
-          "sg90": 90,
-          "mcp": 90,
-          "pip": 0
-        },
-        "2": {
-          "sg90": -9,
-          "mcp": 15,
-          "pip": 63
-        },
-        "3": {
-          "sg90": 25,
-          "mcp": 34,
-          "pip": 59
-        }
-      }
-    },
-    {
       "id": "power_grip",
       "name": "Power Grip",
       "targets": {
