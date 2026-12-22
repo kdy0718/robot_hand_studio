@@ -17,6 +17,7 @@ import type { FingerDef, PoseTarget } from '../core/profileSchema';
 import {
   PROTOCOL_POS_BOUNDS,
   posBoundsError,
+  STATUS_FLAGS,
   type AngleRange,
   type CalAxis,
   type NodeId,
@@ -26,7 +27,7 @@ import type { MockHandOptions } from '../transport/mockHand';
 import type { ITransport, TransportKind } from '../transport/types';
 import { DEFAULT_BAUD_RATE } from '../transport/webSerial';
 import { describeArbiterError, describeStopResult, runArbiterAction, type ActionResult } from './safeAction';
-import { computeGates, computeNodeGate, type NodeGate } from './uiGating';
+import { computeGates, computeNodeGate, STALE_TELEM_MS, type NodeGate } from './uiGating';
 import { findDescriptor } from './transportRegistry';
 
 export type { ArmState, ControlAuthority, StopResult };
@@ -47,12 +48,14 @@ export const PID_SEED_TOLERANCE_DEG = 2;
 function confirmsIdle(ev: NodeStoreEvent, sentAtMs: number): boolean {
   if (ev.kind !== 'telem') return false;
   const t = ev.line;
-  const state = ev.state;
   return (
     t.online &&
+    t.age >= 0 &&
+    t.age <= STALE_TELEM_MS &&
     ev.atMs - t.age >= sentAtMs &&
     t.mode === 'IDLE' &&
-    !state.statusFlags.FAILSAFE &&
+    (t.flags & STATUS_FLAGS.FAILSAFE) === 0 &&
+    !ev.state.statusFlags.FAILSAFE &&
     t.cmd !== 'PID' &&
     t.cmd !== 'RAW' &&
     t.cmd !== 'CALIB'
@@ -107,6 +110,11 @@ export class HardwareSession {
   /** Node ids of the configured profile: what ALL IDLE must confirm. */
   private nodeIds: NodeId[] = [];
   private readonly profileBounds = new Map<NodeId, PosBounds>();
+  /** Bumped on every connection transition: a confirmation never carries over to another link. */
+  private connGen = 0;
+  /** Cancels a multi-axis CLRSTALL. Separate from seqGen so another finger's mode entry cannot abort it. */
+  private stallCancelGen = 0;
+  private readonly idleWaitWakers = new Set<() => void>();
 
   constructor(options: SessionOptions = {}) {
     this.now = options.now ?? defaultNow;
@@ -226,7 +234,7 @@ export class HardwareSession {
     this.baud = baudRate;
     this.nodeIds = [...nodeIds];
     const transport = d.create({ nodeIds: [...nodeIds], baudRate, mockOptions: this.mockOptions });
-    const arbiter = new CommandArbiter(transport, { store: this.store });
+    const arbiter = new CommandArbiter(transport, { store: this.store, canSendMotion: (id) => this.canControlNode(id) });
     this.transport = transport;
     this.arbiter = arbiter;
     // A new arbiter defaults to 'local': re-apply the stored authority before anything connects.
@@ -247,22 +255,43 @@ export class HardwareSession {
       arbiter.onControlAuthorityChange((a) => {
         this.authorityPref = a;
         this.seqGen++;
+        this.stallCancelGen++;
         this.emit({ type: 'state' });
       }),
       arbiter.onError((e) => this.say(`Arbiter: ${e.message}`, true)),
       transport.onStateChange(() => {
         this.seqGen++;
+        this.connGen++;
+        this.stallCancelGen++;
+        this.wakeIdleWaiters();
         this.emit({ type: 'state' });
+      }),
+      // A node whose gate closes loses its queued motion at once, not only at the next flush.
+      this.store.subscribeEvents((ev) => {
+        if (ev.kind !== 'telem' || !this.connected || this.canControlNode(ev.nodeId)) return;
+        try {
+          this.arbiter?.cancelNodeMotion(ev.nodeId);
+        } catch {
+          /* a node id outside the protocol range has nothing queued */
+        }
       }),
     );
     this.emit({ type: 'state' });
     return null;
   }
 
+  private wakeIdleWaiters(): void {
+    for (const wake of [...this.idleWaitWakers]) wake();
+  }
+
   private teardown(): void {
+    this.connGen++;
+    this.stallCancelGen++;
+    this.wakeIdleWaiters();
     for (const u of this.unsubs.splice(0)) u();
     this.transitioningNodes.clear();
     this.busy = false;
+    const transport = this.transport;
     try {
       this.arbiter?.dispose();
     } catch (err) {
@@ -270,9 +299,15 @@ export class HardwareSession {
     }
     this.arbiter = null;
     this.transport = null;
+    if (transport && transport.isConnected()) void transport.disconnect().catch(() => undefined);
   }
 
+  /** Releases the link. With local authority a best-effort STOP is written first; it is never awaited or confirmed. */
   dispose(): void {
+    if (this.connected && this.authority === 'local' && this.arbiter) {
+      const arb = this.arbiter;
+      void runArbiterAction(() => arb.emergencyStop('ALL'));
+    }
     this.teardown();
     this.listeners.clear();
   }
@@ -315,6 +350,7 @@ export class HardwareSession {
     if (this.connBusy) return;
     this.connBusy = true;
     this.seqGen++;
+    this.stallCancelGen++;
     this.emit({ type: 'state' });
     try {
       if (this.connected && this.authority === 'local') {
@@ -331,6 +367,7 @@ export class HardwareSession {
   async emergencyStop(): Promise<StopResult | null> {
     this.latched = true;
     this.seqGen++;
+    this.stallCancelGen++;
     const stopId = ++this.estopSeq;
     if (!this.arbiter || !this.connected) {
       this.emit({ type: 'estop', confirmed: false, phase: 'local', detail: 'offline' });
@@ -442,34 +479,57 @@ export class HardwareSession {
       return notSent;
     }
     this.seqGen++;
+    const startConnGen = this.connGen;
+    const sameConn = (): boolean => this.connected && this.connGen === startConnGen;
     const ids = target === 'ALL' ? this.idleTargets() : [target];
-    const sentAtMs = this.now();
-    if (!(await this.act('IDLE', (a) => a.setMode(target, 'IDLE'))).ok) return notSent;
+    let sentAtMs = this.now();
+    let writeStarted = false;
 
     const confirmed = new Set<NodeId>();
     let allDone: () => void = () => undefined;
     const all = new Promise<void>((r) => {
       allDone = r;
     });
+    const wake = (): void => {
+      confirmed.clear();
+      allDone();
+    };
+    // Subscribe BEFORE sending: a frame can arrive while the write is still completing.
+    this.idleWaitWakers.add(wake);
     const off = this.store.subscribeEvents((ev) => {
+      if (!writeStarted || !sameConn()) return;
       if (ev.kind !== 'telem' || !ids.includes(ev.nodeId)) return;
-      // The latest frame wins: a later non-IDLE report revokes an earlier confirmation.
+      // The latest frame wins: a later non-IDLE or stale report revokes an earlier confirmation.
       if (confirmsIdle(ev, sentAtMs)) confirmed.add(ev.nodeId);
       else confirmed.delete(ev.nodeId);
       if (confirmed.size === ids.length) allDone();
     });
     try {
-      await Promise.race([all, this.sleep(opts.timeoutMs ?? IDLE_CONFIRM_TIMEOUT_MS)]);
+      const sent = await this.act('IDLE', (a) =>
+        a.setMode(target, 'IDLE', {
+          onWriteStart: () => {
+            writeStarted = true;
+            sentAtMs = this.now();
+          },
+        }),
+      );
+      if (!sent.ok) return notSent;
+      writeStarted = true;
+      if (confirmed.size < ids.length && sameConn()) {
+        await Promise.race([all, this.sleep(opts.timeoutMs ?? IDLE_CONFIRM_TIMEOUT_MS)]);
+      }
     } finally {
       off();
+      this.idleWaitWakers.delete(wake);
     }
 
     const nodes: Record<NodeId, NodeIdleStatus> = {};
     for (const id of ids) {
-      const ok = confirmed.has(id);
+      const ok = sameConn() && confirmed.has(id) && this.getNodeGate(id).fresh;
       nodes[id] = { nodeId: id, confirmed: ok, reason: ok ? 'confirmed' : this.idleFailure(id, sentAtMs) };
     }
-    const result: IdleResult = { sent: true, confirmed: ids.length > 0 && confirmed.size === ids.length, nodes };
+    const allConfirmed = ids.length > 0 && ids.every((id) => nodes[id].confirmed);
+    const result: IdleResult = { sent: true, confirmed: allConfirmed, nodes };
     this.say(this.describeIdle(result), !result.confirmed);
     return result;
   }
@@ -503,6 +563,16 @@ export class HardwareSession {
     await this.sleep(this.posFlushMs + 10); // one flush interval so the seed P2 line is on the wire first
     if (gen !== this.seqGen || !this.isLive()) {
       this.say(`${what} aborted: E-STOP, disarm, disconnect or authority change`, true);
+      return false;
+    }
+    return true;
+  }
+
+  /** Proves the buffered seed was really written before the MODE line that depends on it. */
+  private async flushSeed(gen: number, id: NodeId, kind: 'POS' | 'RAW', label: string): Promise<boolean> {
+    if (!(await this.act(`${kind} F${id}`, (a) => a.flushMotionKey(id, kind))).ok) return false;
+    if (gen !== this.seqGen || !this.isLive()) {
+      this.say(`${label} aborted: E-STOP, disarm, disconnect or authority change`, true);
       return false;
     }
     return true;
@@ -567,6 +637,9 @@ export class HardwareSession {
       if (!(await this.afterWait(gen, `PID F${id}`))) return false;
       const later = this.healthyNode(id);
       if (typeof later === 'string') return this.refuse('PID', later);
+      if (!(await this.flushSeed(gen, id, 'POS', `PID F${id}`))) return false;
+      const afterFlush = this.healthyNode(id);
+      if (typeof afterFlush === 'string') return this.refuse('PID', afterFlush);
       return (await this.act(`MODE ${id} PID`, (a) => a.setMode(id, 'PID'))).ok;
     } finally {
       this.endSequence([id]);
@@ -585,6 +658,9 @@ export class HardwareSession {
       if (!(await this.afterWait(gen, `RAW F${id}`))) return false;
       const later = this.healthyNode(id);
       if (typeof later === 'string') return this.refuse('RAW', later);
+      if (!(await this.flushSeed(gen, id, 'RAW', `RAW F${id}`))) return false;
+      const afterFlush = this.healthyNode(id);
+      if (typeof afterFlush === 'string') return this.refuse('RAW', afterFlush);
       return (await this.act(`MODE ${id} RAW`, (a) => a.setMode(id, 'RAW'))).ok;
     } finally {
       this.endSequence([id]);
@@ -618,6 +694,12 @@ export class HardwareSession {
           skipped.push(later);
           continue;
         }
+        if (!(await this.flushSeed(gen, id, 'POS', 'ALL PID'))) return false;
+        const afterFlush = this.healthyNode(id);
+        if (typeof afterFlush === 'string') {
+          skipped.push(afterFlush);
+          continue;
+        }
         if (!(await this.act(`MODE ${id} PID`, (a) => a.setMode(id, 'PID'))).ok) return false;
       }
       if (skipped.length > 0) this.say(`ALL PID: skipped ${skipped.join('; ')}`, true);
@@ -633,23 +715,34 @@ export class HardwareSession {
 
   canClearStall(id: NodeId, nowMs: number = this.now()): boolean {
     const g = this.getNodeGate(id, nowMs);
-    return this.connected && this.authority === 'local' && g.online && g.fresh && g.stall && !this.clearingStalls.has(id);
+    // IDLE only: clearing a stall on a node still in PID would resume motion toward its retained setpoint.
+    return (
+      this.connected &&
+      this.authority === 'local' &&
+      g.online &&
+      g.fresh &&
+      g.stall &&
+      g.mode === 'IDLE' &&
+      !this.clearingStalls.has(id)
+    );
   }
 
   /** CLRSTALL for the stalled axes only, A then B; each needs its ACK before the next is sent. */
   async clearStall(id: NodeId): Promise<boolean> {
     const n = this.store.get(id);
     if (!n || !this.canClearStall(id)) {
-      return this.refuse(`CLR STALL F${id}`, 'requires local authority and a fresh, stalled node');
+      return this.refuse(`CLR STALL F${id}`, 'requires local authority and a fresh, stalled node in IDLE');
     }
     const axes: CalAxis[] = [];
     if (n.statusFlags.STALL_A) axes.push('A');
     if (n.statusFlags.STALL_B) axes.push('B');
-    const gen = this.seqGen;
+    const gen = this.stallCancelGen;
     this.clearingStalls.add(id);
     try {
       for (const axis of axes) {
-        if (gen !== this.seqGen) return this.refuse(`CLR STALL F${id}`, 'interrupted: remaining axis not sent');
+        if (gen !== this.stallCancelGen || !this.connected || this.authority !== 'local') {
+          return this.refuse(`CLR STALL F${id}`, 'interrupted: remaining axis not sent');
+        }
         const r = await this.clrstall(id, axis);
         if (!r.ok) return false;
         if (!r.value.confirmed) return this.refuse(`CLR STALL F${id} ${axis}`, `not confirmed (${r.value.result})`);

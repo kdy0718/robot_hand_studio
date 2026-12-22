@@ -21,7 +21,7 @@ import { RealtimeGraph } from './ui/RealtimeGraph';
 import { el } from './ui/dom';
 import { HardwareSession } from './ui/hardwareSession';
 import { PoseStreamer, splitControllable, type TelemetryAngles } from './ui/poseStreamer';
-import { STALE_TELEM_MS, isTelemFresh } from './ui/uiGating';
+import { STALE_TELEM_MS } from './ui/uiGating';
 
 const PROFILES = [
   { id: '3f_human', label: '3F Human', path: 'profiles/3f_human.json' },
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
     const now = performance.now();
     for (const f of profile.fingers) {
       const n = session.store.get(f.nodeId);
-      if (n) out.set(f.nodeId, { online: n.online, fresh: isTelemFresh(n.lastTelemMs, now), sg90: n.sg90, mcp: n.mcp, pip: n.pip });
+      if (n) out.set(f.nodeId, { online: n.online, fresh: session.getNodeGate(f.nodeId, now).fresh, sg90: n.sg90, mcp: n.mcp, pip: n.pip });
     }
     return out;
   };

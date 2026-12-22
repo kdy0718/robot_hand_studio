@@ -266,6 +266,46 @@ describe('C. per-node control gate', () => {
     const t = { sg90: 0, mcp: 0, pip: 0 };
     expect(splitControllable({ 1: t, 2: t }, (id) => id === 1)).toEqual({ allowed: { 1: t }, skipped: [2] });
   });
+
+  it.each(FAULTS)('a POS buffered before a node turns %s never reaches the wire', async (_reason, fault) => {
+    const r = await sessionRig();
+    expect(await r.s.pos(1, 0, 10, 10)).toBe(true);
+    expect(await r.s.pos(2, 0, 10, 10)).toBe(true);
+    fault(r);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(r.sent('POS')).toEqual(['POS 1 0 10 10']);
+  });
+
+  it('cancelNodeMotion() recalls the queued POS and MODE writes of one node only', async () => {
+    const t = new HeldTransport();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    arb.armMotion();
+    t.hold = true;
+    arb.pos(1, 0, 10, 10);
+    arb.pos(2, 0, 10, 10);
+    await vi.advanceTimersByTimeAsync(100);
+    const mode = arb.setMode(2, 'PID').then(
+      () => 'sent',
+      () => 'aborted',
+    );
+    arb.cancelNodeMotion(2);
+    t.release();
+    expect(await mode).toBe('aborted');
+    expect(t.sent.filter((l) => /^(POS|MODE)/.test(l))).toEqual(['POS 1 0 10 10']);
+  });
+
+  it.each([
+    ['PID', 'POS'],
+    ['RAW', 'RAW'],
+  ] as const)('sends no MODE %s when the %s seed write fails', async (mode, seed) => {
+    const r = await sessionRig();
+    r.mock.setFailNextWrite();
+    expect(await (mode === 'PID' ? r.s.enterPid(1) : r.s.enterRaw(1))).toBe(false);
+    expect(r.sent('MODE')).toEqual([]);
+    expect(r.sent(seed)).toEqual([]);
+  });
+
 });
 
 // ---- A. per-axis CAL CAP (DEF-02, DEF-08) ----------------------------------------------------------
@@ -481,6 +521,53 @@ describe('D. Host/FW state and IDLE confirmation', () => {
     };
     expect((await r.s.idle(1)).confirmed).toBe(ok);
   });
+
+  it('accepts a frame that arrives while the IDLE write is still completing', async () => {
+    const r = await sessionRig();
+    const send = r.mock.sendLine.bind(r.mock);
+    vi.spyOn(r.mock, 'sendLine').mockImplementation(async (line, options) => {
+      await send(line, options);
+      if (line !== 'MODE 1 IDLE') return;
+      r.clock.now += 100;
+      r.emit(telem(1));
+    });
+    r.hooks.sleep = async () => undefined;
+    expect((await r.s.idle(1)).confirmed).toBe(true);
+  });
+
+  it('rejects node data older than the stale window even if it is newer than the send', async () => {
+    const r = await sessionRig();
+    r.hooks.sleep = async () => {
+      r.clock.now += 700;
+      r.emit(telem(1, { age: 600 }));
+    };
+    expect(await r.s.idle(1)).toMatchObject({ confirmed: false, nodes: { 1: { reason: 'stale' } } });
+  });
+
+  it('revokes an early confirmation that ages out while other nodes are still pending', async () => {
+    const r = await sessionRig();
+    r.hooks.sleep = async () => {
+      r.clock.now += 100;
+      r.emit(telem(1));
+      r.clock.now += 600;
+      r.emit(telem(2));
+      r.emit(telem(3));
+    };
+    const res = await r.s.idle('ALL');
+    expect(res.confirmed).toBe(false);
+    expect(res.nodes[1]).toMatchObject({ confirmed: false, reason: 'stale' });
+    expect(res.nodes[2].confirmed).toBe(true);
+  });
+
+  it('ends at once, unconfirmed, when the link drops', async () => {
+    const r = await sessionRig();
+    r.hooks.sleep = () => new Promise<void>(() => undefined); // only the disconnect can end the wait
+    const pending = r.s.idle(1);
+    await vi.advanceTimersByTimeAsync(0);
+    await r.mock.disconnect();
+    expect(await pending).toMatchObject({ sent: true, confirmed: false, nodes: { 1: { reason: 'offline' } } });
+  });
+
 });
 
 // ---- E. DISARM / E-STOP / CAL permissions (DEF-05, DEF-13) ------------------------------------------
@@ -545,6 +632,19 @@ describe('E. DISARM, E-STOP and CAL permissions', () => {
     t.release();
     expect(t.sent.filter((l) => l.startsWith('CAL'))).toEqual(['CAL EXIT 1']);
   });
+
+  it('a broadcast STOP rejected by a node outside the online set keeps ARM blocked', async () => {
+    const t = new HeldTransport();
+    const arb = new CommandArbiter(t);
+    await arb.connect();
+    t.emit(telem(1));
+    const stop = arb.emergencyStop('ALL');
+    t.emit('@TUNE id=2 cmd=STOP txn=1 result=REJECTED');
+    t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
+    expect(await stop).toMatchObject({ confirmed: false, outcome: 'REJECTED' });
+    expect(errCode(() => arb.armMotion())).toBe('BUSY');
+  });
+
 });
 
 // ---- F. raw CLI protection (DEF-07) -----------------------------------------------------------------
@@ -577,6 +677,14 @@ describe('F. raw CLI protection', () => {
     expect(await r.s.sendRawCommand('SCAN')).toMatchObject({ ok: false, code: 'ADMIN_BLOCKED' });
     expect(await r.s.sendRawCommand('STATUS')).toMatchObject({ ok: true });
   });
+
+  it.each(['STATUS\n', '\rHELP', 'TELEM 1\r\n', 'HELP\v'])('rejects %j synchronously and sends nothing', async (line) => {
+    const r = await arbRig();
+    const before = r.mock.hostLines.length;
+    expect(errCode(() => r.arb.sendRaw(line))).toBe('RAW_BLOCKED');
+    expect(r.mock.hostLines).toHaveLength(before);
+  });
+
 });
 
 // ---- G. SG90 semantics, versions and NodeStore events (DEF-09, DEF-10, DEF-11) ----------------------
@@ -647,6 +755,33 @@ describe('G. SG90 semantics, versions and NodeStore events', () => {
     store.ingest(parseLine(telem(1)));
     expect(seen).toEqual([1, 2]);
   });
+
+  it('event payloads stay frame-consistent when a legacy subscriber ingests re-entrantly', () => {
+    const store = new NodeStore(() => 0);
+    const seen: Array<[number, number]> = [];
+    let reentered = false;
+    store.subscribe(() => {
+      if (reentered) return;
+      reentered = true;
+      store.ingest(parseLine(telem(1, { mcp: 20, flags: '0x004F' })));
+    });
+    store.subscribeEvents((e) => seen.push([e.state.mcp, e.state.flags]));
+    store.ingest(parseLine(telem(1, { mcp: 10 })));
+    expect(seen).toEqual([[10, 0x000f], [20, 0x004f]]);
+  });
+
+  it('isolates a rejecting async event subscriber', async () => {
+    const store = new NodeStore(() => 0);
+    const seen: number[] = [];
+    store.subscribeEvents(async () => {
+      throw new Error('async subscriber');
+    });
+    store.subscribeEvents((e) => seen.push(e.seq));
+    store.ingest(parseLine(telem(1)));
+    await vi.advanceTimersByTimeAsync(0); // an unhandled rejection would fail the run
+    expect(seen).toEqual([1]);
+  });
+
 });
 
 // ---- Stage 4 facade and CLR STALL -------------------------------------------------------------------
@@ -709,4 +844,51 @@ describe('Stage 4 facade', () => {
     expect(await r.s.clearStall(1)).toBe(false);
     expect(r.sent('CLRSTALL')).toEqual([]);
   });
+
+  it('CLR STALL is refused while the stalled node is still in PID, and allowed once IDLE', async () => {
+    const r = await sessionRig();
+    expect(await r.s.enterPid(2)).toBe(true);
+    r.mock.injectStall(2, 'A');
+    r.feed();
+    expect(r.s.store.get(2)?.mode).toBe('PID');
+    expect(r.s.canClearStall(2)).toBe(false);
+    expect(await r.s.clearStall(2)).toBe(false);
+    expect(r.sent('CLRSTALL')).toEqual([]);
+
+    r.hooks.sleep = async () => r.feed();
+    expect((await r.s.idle(2)).confirmed).toBe(true);
+    expect(r.s.canClearStall(2)).toBe(true);
+    const done = r.s.clearStall(2);
+    await r.pump(100);
+    expect(await done).toBe(true);
+    expect(r.sent('CLRSTALL')).toEqual(['CLRSTALL 2 A']);
+  });
+
+  it("another finger's mode entry does not abort a two-axis CLR STALL", async () => {
+    const r = await sessionRig();
+    r.mock.injectStall(2, 'A');
+    r.mock.injectStall(2, 'B');
+    r.feed();
+    const done = r.s.clearStall(2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.sent('CLRSTALL')).toEqual(['CLRSTALL 2 A']);
+    r.hooks.sleep = async () => undefined;
+    expect(await r.s.enterPid(1)).toBe(true);
+    await r.pump(150);
+    expect(await done).toBe(true);
+    expect(r.sent('CLRSTALL')).toEqual(['CLRSTALL 2 A', 'CLRSTALL 2 B']);
+  });
+
+  it('dispose() writes STOP, disconnects the transport and leaves no timer running', async () => {
+    const s = new HardwareSession({ mockOptions: { autoStep: true } });
+    expect(s.configure('mock', [1, 2, 3])).toBeNull();
+    const mock = (s as unknown as { transport: MockHandTransport }).transport;
+    expect(await s.connect()).toBe(true);
+    s.dispose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mock.hostLines).toContain('STOP');
+    expect(mock.isConnected()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
 });

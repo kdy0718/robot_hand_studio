@@ -49,7 +49,7 @@ export interface NodeState {
 
 export type NodeStoreListener = (state: NodeState) => void;
 
-/** One real ingested line. `seq` is monotonic per store; `line` is the frame itself, `state` the live node. */
+/** One real ingested line. `seq` is monotonic per store; `line` is the frame itself, `state` a snapshot of the node. */
 export type NodeStoreEvent =
   | { kind: 'telem'; nodeId: NodeId; seq: number; atMs: number; line: TelemLine; state: NodeState }
   | { kind: 'cal'; nodeId: NodeId; seq: number; atMs: number; line: CalLine; state: NodeState }
@@ -61,6 +61,29 @@ export function defaultNodeLabel(id: NodeId): string {
 
 const defaultClock = (): number =>
   typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+
+/** Frame-consistent copy for an event payload: later ingests must not rewrite what an event reported. */
+function cloneNodeState(n: NodeState): NodeState {
+  return {
+    ...n,
+    statusFlags: { ...n.statusFlags },
+    extras: { ...n.extras },
+  };
+}
+
+/** Runs a subscriber so neither a synchronous throw nor a rejected returned promise can escape. */
+function invokeIsolated<T>(cb: (arg: T) => void, arg: T): void {
+  try {
+    const res: unknown = cb(arg);
+    if (typeof (res as PromiseLike<unknown> | null | undefined)?.then === 'function') {
+      (res as PromiseLike<unknown>).then(undefined, () => {
+        /* subscriber errors must not corrupt the store */
+      });
+    }
+  } catch {
+    /* subscriber errors must not corrupt the store */
+  }
+}
 
 export class NodeStore {
   private readonly nodes = new Map<NodeId, NodeState>();
@@ -159,7 +182,7 @@ export class NodeStore {
     n.extras = { ...t.extras };
     const s = this.stamp(now);
     n.telemSeq = s.seq;
-    this.queueEvent({ kind: 'telem', nodeId: t.id, ...s, line: t, state: n });
+    this.queueEvent({ kind: 'telem', nodeId: t.id, ...s, line: t, state: cloneNodeState(n) });
     this.emit(n);
     this.flushEvents();
     return n;
@@ -171,7 +194,7 @@ export class NodeStore {
     n.lastCal = c;
     n.lastCalMs = s.atMs;
     n.lastCalSeq = s.seq;
-    this.queueEvent({ kind: 'cal', nodeId: c.id, ...s, line: c, state: n });
+    this.queueEvent({ kind: 'cal', nodeId: c.id, ...s, line: c, state: cloneNodeState(n) });
     this.emit(n);
     this.flushEvents();
     return n;
@@ -183,7 +206,7 @@ export class NodeStore {
     n.lastTune = t;
     n.lastTuneMs = s.atMs;
     n.lastTuneSeq = s.seq;
-    this.queueEvent({ kind: 'tune', nodeId: t.id, ...s, line: t, state: n });
+    this.queueEvent({ kind: 'tune', nodeId: t.id, ...s, line: t, state: cloneNodeState(n) });
     this.emit(n);
     this.flushEvents();
     return n;
@@ -257,13 +280,7 @@ export class NodeStore {
     this.dispatchingEvents = true;
     try {
       for (let ev = this.pendingEvents.shift(); ev; ev = this.pendingEvents.shift()) {
-        for (const cb of [...this.eventListeners]) {
-          try {
-            cb(ev);
-          } catch {
-            /* subscriber errors must not corrupt the store */
-          }
-        }
+        for (const cb of [...this.eventListeners]) invokeIsolated(cb, ev);
       }
     } finally {
       this.dispatchingEvents = false;
@@ -271,12 +288,6 @@ export class NodeStore {
   }
 
   private emit(n: NodeState): void {
-    for (const cb of [...this.listeners]) {
-      try {
-        cb(n);
-      } catch {
-        /* subscriber errors must not corrupt the store */
-      }
-    }
+    for (const cb of [...this.listeners]) invokeIsolated(cb, n);
   }
 }

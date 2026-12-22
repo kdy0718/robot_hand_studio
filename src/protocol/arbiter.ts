@@ -149,6 +149,8 @@ export interface ArbiterOptions {
   store?: NodeStore;
   /** P2 (POS/RAW) coalescing flush interval in ms: integer 10..1000, default TIMING.POS_FLUSH_MS (100 ms = 10 Hz). */
   posFlushIntervalMs?: number;
+  /** Optional per-node dispatch gate for buffered POS/RAW: `false` cancels that node's queued motion instead. */
+  canSendMotion?: (id: NodeId) => boolean;
 }
 
 interface PendingTune {
@@ -335,6 +337,12 @@ export class CommandArbiter {
   private targetNode: NodeId | null = null;
   private activeAxis: CalAxis = 'A';
   private readonly p2 = new Map<string, string>();
+  /** Per-key P2 bookkeeping so flushMotionKey() can prove the latest buffered frame was written. */
+  private readonly p2Seq = new Map<string, number>();
+  private readonly p2FlushedSeq = new Map<string, number>();
+  private readonly p2LastError = new Map<string, Error>();
+  private readonly p2Flights = new Map<string, Promise<void>>();
+  private readonly canSendMotion?: (id: NodeId) => boolean;
   private p2Timer: ReturnType<typeof setInterval> | null = null;
   private authority: ControlAuthority = 'local';
   private readonly authorityCbs = new Set<(a: ControlAuthority) => void>();
@@ -355,6 +363,7 @@ export class CommandArbiter {
     reqIntRange('posFlushIntervalMs', flushMs, MIN_POS_FLUSH_INTERVAL_MS, MAX_POS_FLUSH_INTERVAL_MS);
     this.posFlushMs = flushMs;
     this.store = options.store;
+    this.canSendMotion = options.canSendMotion;
     this.unsubs.push(transport.onLine((l) => this.onLine(l)));
     this.unsubs.push(transport.onStateChange((c) => this.onState(c)));
     if (transport.isConnected()) this.onState(true);
@@ -548,6 +557,9 @@ export class CommandArbiter {
       if (this.p2Timer !== null) clearInterval(this.p2Timer);
       this.p2Timer = null;
       this.p2.clear();
+      this.p2Seq.clear();
+      this.p2FlushedSeq.clear();
+      this.p2LastError.clear();
       this.abortMotion('ALL'); // unsent POS/RAW frames must not reach the wire after disarm
       this.abortUnwrittenModes('ALL'); // ...nor a still-queued MODE PID|RAW (disarm, E-STOP, observe_only, reset)
       // ...nor a still-queued CAL ENTER|NUDGE|CAP|SAVE. resetAll() resolves every pending CAL as DISCONNECTED instead.
@@ -569,6 +581,7 @@ export class CommandArbiter {
       for (const c of this.nodeAborts.values()) c.abort();
       this.nodeAborts.clear();
       this.p2InFlight.clear();
+      this.p2Flights.clear();
       return;
     }
     const c = this.nodeAborts.get(target);
@@ -578,6 +591,19 @@ export class CommandArbiter {
     }
     this.p2InFlight.delete(`POS:${target}`);
     this.p2InFlight.delete(`RAW:${target}`);
+    this.p2Flights.delete(`POS:${target}`);
+    this.p2Flights.delete(`RAW:${target}`);
+  }
+
+  /** Purges buffered P2 frames and aborts unwritten transport motion / MODE PID|RAW writes for one node. */
+  cancelNodeMotion(id: NodeId): void {
+    reqNodeId(id);
+    for (const key of [`POS:${id}`, `RAW:${id}`]) {
+      this.p2.delete(key);
+      this.p2LastError.delete(key);
+    }
+    this.abortMotion(id);
+    this.abortUnwrittenModes(id);
   }
 
   /** Listener errors are isolated so they can never abort a safety path. */
@@ -1015,11 +1041,14 @@ export class CommandArbiter {
           if (!this.stopUnconfirmedAll && this.stopUnconfirmedNodes.size === 0) this.stopWriteFaulted = false;
         }
       } else if (w.target === 'ALL') {
-        const affected = new Set<NodeId>([...w.expected, ...this.onlineNodes]);
-        if (affected.size === 0 || forced === 'WRITE_ERROR') this.stopUnconfirmedAll = true;
+        const affected = new Set<NodeId>([...w.expected, ...this.onlineNodes, ...w.replies.keys()]);
         for (const id of affected) {
           if (forced !== 'WRITE_ERROR' && w.replies.get(id) === 'ACK') this.stopUnconfirmedNodes.delete(id);
           else this.stopUnconfirmedNodes.add(id);
+        }
+        // An unconfirmed broadcast must always leave a latch behind, even if no single node can be blamed.
+        if (affected.size === 0 || forced === 'WRITE_ERROR' || this.stopUnconfirmedNodes.size === 0) {
+          this.stopUnconfirmedAll = true;
         }
       } else {
         this.stopUnconfirmedNodes.add(w.target);
@@ -1110,7 +1139,11 @@ export class CommandArbiter {
   // ---- mode / telemetry / raw passthrough ------------------------------------------------------
 
   /** IDLE is always allowed; PID and RAW require armMotion(). */
-  setMode(target: NodeId | 'ALL', mode: 'IDLE' | 'RAW' | 'PID'): Promise<void> {
+  setMode(
+    target: NodeId | 'ALL',
+    mode: 'IDLE' | 'RAW' | 'PID',
+    options?: { onWriteStart?: () => void }, // IDLE only: lets a caller time-stamp the actual write
+  ): Promise<void> {
     if (mode !== 'IDLE' && mode !== 'RAW' && mode !== 'PID') {
       throw new ArbiterError('INVALID_ARGUMENT', 'mode must be IDLE, RAW or PID');
     }
@@ -1145,7 +1178,9 @@ export class CommandArbiter {
       this.abortUnwrittenModes(target); // ...and this node's unsent MODE PID|RAW frames
       this.abortUnwrittenCals(['NUDGE'], target); // ...and this node's unsent CAL NUDGE frames
     }
-    return this.transport.sendLine(`MODE ${target} ${mode}`);
+    return options?.onWriteStart
+      ? this.transport.sendLine(`MODE ${target} ${mode}`, { onWriteStart: options.onWriteStart })
+      : this.transport.sendLine(`MODE ${target} ${mode}`);
   }
 
   /** Enabling telemetry (`1..5` / `ALL`) is monitoring and stays allowed in observe_only; `OFF` disables it hub-wide. */
@@ -1170,8 +1205,9 @@ export class CommandArbiter {
    * Checks run on the whitespace-normalised line, so spacing or letter case cannot bypass them.
    */
   sendRaw(line: string): Promise<void> {
-    const normalized = line.trim().replace(/[ \t]+/g, ' ');
-    const verb = normalized.split(' ')[0].toUpperCase();
+    const verb = line.trim().split(/\s+/)[0]?.toUpperCase() ?? '';
+    // Only spaces and tabs are trimmed: a CR/LF must stay in place so the allowlist rejects it.
+    const normalized = line.replace(/^[ \t]+|[ \t]+$/g, '').replace(/[ \t]+/g, ' ');
     if (ADMIN_VERBS.includes(verb)) {
       throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
     }
@@ -1185,6 +1221,8 @@ export class CommandArbiter {
     if (!LOCAL_RAW_RE.test(normalized)) {
       throw new ArbiterError('RAW_BLOCKED', 'only HELP, ?, STATUS and TELEM <1-5|ALL|OFF> can be sent as raw lines');
     }
+    const v = validateOutgoingLine(line);
+    if (!v.ok) throw new ArbiterError('INVALID_ARGUMENT', `invalid line: ${v.reason}`);
     this.requireConnected();
     // Monitoring lines stay queued across a handoff; every other line is local-only and abortable while unwritten.
     return observeAllowed ? this.transport.sendLine(line) : this.sendLocalOnlyLine(line);
@@ -1207,7 +1245,7 @@ export class CommandArbiter {
       reqFinite('maxPwm', maxPwm);
       line += ` ${Math.round(clamp(maxPwm, 0, 1000))}`;
     }
-    this.p2.set(`POS:${id}`, line);
+    this.bufferP2(`POS:${id}`, line);
   }
 
   /** Buffers the latest RAW per node (PWM clamped to -1000..1000). Rejects (no buffering) if DISARMED. */
@@ -1219,7 +1257,13 @@ export class CommandArbiter {
     reqFinite('pwmB', pwmB);
     const a = Math.round(clamp(pwmA, -1000, 1000));
     const b = Math.round(clamp(pwmB, -1000, 1000));
-    this.p2.set(`RAW:${id}`, `RAW ${id} ${a} ${b}`);
+    this.bufferP2(`RAW:${id}`, `RAW ${id} ${a} ${b}`);
+  }
+
+  private bufferP2(key: string, line: string): void {
+    this.p2Seq.set(key, (this.p2Seq.get(key) ?? 0) + 1);
+    this.p2LastError.delete(key);
+    this.p2.set(key, line);
   }
 
   private flushP2(): void {
@@ -1228,29 +1272,82 @@ export class CommandArbiter {
     for (const key of [...this.p2.keys()]) {
       // Re-checked per entry: a re-entrant emergencyStop()/disarm during sendLine() invalidates the flush.
       if (this.arm !== 'ARMED' || !this.transport.isConnected() || this.p2Gen !== gen) return;
-      // One outstanding write per key keeps newer setpoints coalesced in this.p2 under backpressure.
-      if (this.p2InFlight.has(key)) continue;
-      const line = this.p2.get(key);
-      if (line === undefined) continue;
-      this.p2.delete(key);
-      const id = Number(key.slice(key.indexOf(':') + 1));
-      let ctl = this.nodeAborts.get(id);
-      if (!ctl) {
-        ctl = new AbortController();
-        this.nodeAborts.set(id, ctl);
-      }
-      const signal = ctl.signal;
-      this.p2InFlight.add(key);
-      this.transport
-        .sendLine(line, { signal })
-        .catch((e) => {
+      this.dispatchP2Key(key, gen)?.catch(() => undefined); // already reported inside
+    }
+  }
+
+  /** Writes the buffered frame of one key. Null if nothing was sent (busy, empty or gated off). */
+  private dispatchP2Key(key: string, gen: number): Promise<void> | null {
+    // One outstanding write per key keeps newer setpoints coalesced in this.p2 under backpressure.
+    if (this.p2InFlight.has(key)) return null;
+    const line = this.p2.get(key);
+    if (line === undefined) return null;
+    const id = Number(key.slice(key.indexOf(':') + 1));
+    if (this.canSendMotion && !this.canSendMotion(id)) {
+      this.cancelNodeMotion(id);
+      return null;
+    }
+    const seq = this.p2Seq.get(key) ?? 0;
+    this.p2.delete(key);
+    let ctl = this.nodeAborts.get(id);
+    if (!ctl) {
+      ctl = new AbortController();
+      this.nodeAborts.set(id, ctl);
+    }
+    const signal = ctl.signal;
+    this.p2InFlight.add(key);
+    const flight: Promise<void> = this.transport
+      .sendLine(line, { signal })
+      .then(
+        () => {
+          if (!signal.aborted && this.p2Gen === gen) {
+            this.p2FlushedSeq.set(key, Math.max(this.p2FlushedSeq.get(key) ?? 0, seq));
+          }
+        },
+        (e) => {
           // Aborted / post-disarm / post-disconnect failures are expected, not errors.
-          if (signal.aborted) return;
-          if (this.arm === 'ARMED' && this.transport.isConnected()) this.report(e);
-        })
-        .finally(() => {
-          if (this.p2Gen === gen) this.p2InFlight.delete(key);
-        });
+          if (signal.aborted) throw new Error('Write aborted');
+          const err = e instanceof Error ? e : new Error(String(e));
+          if (this.p2Gen === gen) this.p2LastError.set(key, err);
+          if (this.arm === 'ARMED' && this.transport.isConnected()) this.report(err);
+          throw err;
+        },
+      )
+      .finally(() => {
+        // An aborted flight was already unregistered: its bookkeeping may now belong to a newer write.
+        if (this.p2Flights.get(key) !== flight) return;
+        this.p2Flights.delete(key);
+        this.p2InFlight.delete(key);
+      });
+    this.p2Flights.set(key, flight);
+    return flight;
+  }
+
+  /** Resolves once the latest buffered POS or RAW frame of `id` has completed its transport write. */
+  async flushMotionKey(id: NodeId, kind: 'POS' | 'RAW'): Promise<void> {
+    this.requireLocal();
+    reqNodeId(id);
+    this.requireConnected();
+    this.requireArmed();
+    const key = `${kind}:${id}`;
+    const targetSeq = this.p2Seq.get(key) ?? 0;
+    if (targetSeq === 0) throw new ArbiterError('INVALID_ARGUMENT', `no ${kind} seed buffered for node ${id}`);
+    while ((this.p2FlushedSeq.get(key) ?? 0) < targetSeq) {
+      this.requireLocal();
+      this.requireConnected();
+      this.requireArmed();
+      if (this.canSendMotion && !this.canSendMotion(id)) {
+        this.cancelNodeMotion(id);
+        throw new Error(`F${id} is no longer controllable`);
+      }
+      const prevErr = this.p2LastError.get(key);
+      if (prevErr) {
+        this.p2LastError.delete(key);
+        throw prevErr;
+      }
+      const pending = this.p2Flights.get(key) ?? this.dispatchP2Key(key, this.p2Gen);
+      if (!pending) throw new Error(`${kind} seed for node ${id} was cancelled before dispatch`);
+      await pending;
     }
   }
 
