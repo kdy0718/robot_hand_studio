@@ -5,8 +5,12 @@ import type { NodeStore } from '../core/nodeStore';
 import { validateOutgoingLine, type ITransport, type Unsubscribe } from '../transport/types';
 import { parseLine } from './parser';
 import {
+  AXIS_MAX_DEG,
+  CAL_POINT_DEG_BY_AXIS,
   MAX_NODE_ID,
   MIN_NODE_ID,
+  calPointIndex,
+  posBoundsError,
   type CalAxis,
   type CalCmd,
   type CalLine,
@@ -27,6 +31,7 @@ export type ArbiterErrorCode =
   | 'QUEUE_FULL'
   | 'ADMIN_BLOCKED'
   | 'USE_STRUCTURED_API'
+  | 'RAW_BLOCKED'
   | 'OBSERVE_ONLY';
 
 /**
@@ -61,7 +66,9 @@ export const TIMING = {
 export const MAX_QUEUED_TUNES_PER_NODE = 8;
 
 /** Admin verbs that must never be reachable from the studio (no credential UI). */
-export const ADMIN_VERBS: readonly string[] = ['WIFI', 'OTA', 'CH', 'SETWIFI', 'SETID', 'SETCH'];
+export const ADMIN_VERBS: readonly string[] = ['WIFI', 'OTA', 'CH', 'SETWIFI', 'SETID', 'SETCH', 'SCAN', 'REBOOT'];
+/** CAL requests that need ARMED; a still-queued one is dropped on disarm. EXIT is cleanup and is never dropped. */
+const ARMED_CAL_CMDS: readonly CalCmd[] = ['ENTER', 'NUDGE', 'CAP', 'SAVE'];
 const STRUCTURED_ONLY: readonly string[] = [
   'PID', 'PWM', 'LIM', 'STALL', 'DIR', 'SGZERO', 'CLRSTALL', 'SAVE', 'CAL', 'POS', 'RAW', 'MODE', 'STOP',
 ];
@@ -134,6 +141,9 @@ export const MAX_POS_FLUSH_INTERVAL_MS = 1000;
  * mutating form.
  */
 const OBSERVE_ONLY_RAW_RE = /^(?:STATUS|HELP|\?|TELEM (?:ALL|[1-5]))$/i;
+
+/** The complete sendRaw() allowlist in 'local' authority (read-only / diagnostic forms only). */
+const LOCAL_RAW_RE = /^(?:STATUS|HELP|\?|TELEM (?:ALL|[1-5]|OFF))$/i;
 
 export interface ArbiterOptions {
   store?: NodeStore;
@@ -282,14 +292,6 @@ function reqAxis(axis: string): void {
 function reqFinite(name: string, v: number): void {
   if (typeof v !== 'number' || !Number.isFinite(v)) {
     throw new ArbiterError('INVALID_ARGUMENT', `${name} must be a finite number`);
-  }
-}
-
-/** Finite AND representable as a 32-bit float (the firmware's parseF() rejects values that become +/-Inf). */
-function reqFloat32(name: string, v: number): void {
-  reqFinite(name, v);
-  if (!Number.isFinite(Math.fround(v))) {
-    throw new ArbiterError('INVALID_ARGUMENT', `${name} overflows 32-bit float`);
   }
 }
 
@@ -459,10 +461,10 @@ export class CommandArbiter {
     }
   }
 
-  /** Resolves CAL NUDGE requests that are still queued in the transport as PURGED (aborting them); written ones stay. */
-  private abortUnwrittenNudges(target: 'ALL' | NodeId = 'ALL'): void {
+  /** Resolves CAL requests of these kinds that are still queued in the transport as PURGED; written ones stay. */
+  private abortUnwrittenCals(cmds: readonly CalCmd[], target: 'ALL' | NodeId = 'ALL'): void {
     for (const pc of [...this.cals.values()]) {
-      if (pc.cmd === 'NUDGE' && !pc.wireStarted && (target === 'ALL' || pc.id === target)) {
+      if (cmds.includes(pc.cmd) && !pc.wireStarted && (target === 'ALL' || pc.id === target)) {
         this.resolveCal(pc, 'PURGED');
       }
     }
@@ -548,8 +550,8 @@ export class CommandArbiter {
       this.p2.clear();
       this.abortMotion('ALL'); // unsent POS/RAW frames must not reach the wire after disarm
       this.abortUnwrittenModes('ALL'); // ...nor a still-queued MODE PID|RAW (disarm, E-STOP, observe_only, reset)
-      // ...nor a still-queued CAL NUDGE (motor PWM). resetAll() resolves every pending CAL as DISCONNECTED instead.
-      if (!this.resetting) this.abortUnwrittenNudges('ALL');
+      // ...nor a still-queued CAL ENTER|NUDGE|CAP|SAVE. resetAll() resolves every pending CAL as DISCONNECTED instead.
+      if (!this.resetting) this.abortUnwrittenCals(ARMED_CAL_CMDS);
     }
     if (this.arm === s) return false;
     this.arm = s;
@@ -1064,14 +1066,15 @@ export class CommandArbiter {
     reqAxis(axis);
     reqFinite('minDeg', minDeg);
     reqFinite('maxDeg', maxDeg);
-    if (!(minDeg >= 0 && minDeg < maxDeg && maxDeg <= 115)) {
-      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min < max <= 115');
+    const axisMax = AXIS_MAX_DEG[axis];
+    if (!(minDeg >= 0 && minDeg < maxDeg && maxDeg <= axisMax)) {
+      throw new ArbiterError('INVALID_ARGUMENT', `require 0 <= min < max <= ${axisMax} on axis ${axis}`);
     }
     // Validate what is actually sent: 10 vs 10.00001 both format as "10" and the hub requires min < max.
     const sMin = fmt(minDeg);
     const sMax = fmt(maxDeg);
-    if (!(Math.fround(Number(sMin)) < Math.fround(Number(sMax)))) {
-      throw new ArbiterError('INVALID_ARGUMENT', 'require 0 <= min < max <= 115 after wire rounding');
+    if (!(Math.fround(Number(sMin)) < Math.fround(Number(sMax)) && Number(sMax) <= axisMax)) {
+      throw new ArbiterError('INVALID_ARGUMENT', `require 0 <= min < max <= ${axisMax} after wire rounding`);
     }
     return this.submitTune(id, 'LIM', `LIM ${id} ${axis} ${sMin} ${sMax}`);
   }
@@ -1140,7 +1143,7 @@ export class CommandArbiter {
       }
       this.abortMotion(target); // drop this node's unsent POS/RAW frames from the transport queue
       this.abortUnwrittenModes(target); // ...and this node's unsent MODE PID|RAW frames
-      this.abortUnwrittenNudges(target); // ...and this node's unsent CAL NUDGE frames
+      this.abortUnwrittenCals(['NUDGE'], target); // ...and this node's unsent CAL NUDGE frames
     }
     return this.transport.sendLine(`MODE ${target} ${mode}`);
   }
@@ -1161,20 +1164,26 @@ export class CommandArbiter {
   }
 
   /**
-   * Raw CLI passthrough for an engineering console. Admin verbs (WIFI/OTA/CH/SETWIFI/SETID/SETCH) are
-   * always refused, and verbs that have a safety-aware structured API must use it.
+   * Raw CLI passthrough for an engineering console, limited to an explicit allowlist: HELP, ?, STATUS and
+   * TELEM <1-5|ALL|OFF> (no OFF in observe_only). Admin verbs (WIFI/OTA/CH/SETWIFI/SETID/SETCH/SCAN/REBOOT) are
+   * always refused, verbs with a safety-aware structured API must use it, and anything else is RAW_BLOCKED.
+   * Checks run on the whitespace-normalised line, so spacing or letter case cannot bypass them.
    */
   sendRaw(line: string): Promise<void> {
-    const verb = line.trim().split(/[ \t]+/)[0]?.toUpperCase() ?? '';
+    const normalized = line.trim().replace(/[ \t]+/g, ' ');
+    const verb = normalized.split(' ')[0].toUpperCase();
     if (ADMIN_VERBS.includes(verb)) {
       throw new ArbiterError('ADMIN_BLOCKED', `${verb} is an admin command and is not available in the studio`);
     }
-    const observeAllowed = OBSERVE_ONLY_RAW_RE.test(line.trim().replace(/[ \t]+/g, ' '));
+    const observeAllowed = OBSERVE_ONLY_RAW_RE.test(normalized);
     if (this.authority !== 'local' && !observeAllowed) {
       throw new ArbiterError('OBSERVE_ONLY', 'only read-only TELEM <1-5|ALL>, STATUS, HELP and ? are allowed in observe_only');
     }
     if (STRUCTURED_ONLY.includes(verb)) {
       throw new ArbiterError('USE_STRUCTURED_API', `${verb} must be sent through its structured arbiter API`);
+    }
+    if (!LOCAL_RAW_RE.test(normalized)) {
+      throw new ArbiterError('RAW_BLOCKED', 'only HELP, ?, STATUS and TELEM <1-5|ALL|OFF> can be sent as raw lines');
     }
     this.requireConnected();
     // Monitoring lines stay queued across a handoff; every other line is local-only and abortable while unwritten.
@@ -1183,15 +1192,17 @@ export class CommandArbiter {
 
   // ---- P2: continuous POS / RAW (latest-value coalescing) ---------------------------------------
 
-  /** Buffers the latest POS per node; flushed every 100 ms while ARMED. Rejects (no buffering) if DISARMED. */
+  /**
+   * Buffers the latest POS per node; flushed every 100 ms while ARMED. Rejects (no buffering) if DISARMED or if any
+   * angle is non-finite or outside the protocol bounds: angles are never clamped (only max_pwm is).
+   */
   pos(id: NodeId, sg90Deg: number, mcpDeg: number, pipDeg: number, maxPwm?: number): void {
     this.requireLocal();
     this.requireArmed();
     reqNodeId(id);
-    reqFloat32('sg90', sg90Deg);
-    reqFinite('mcp', mcpDeg);
-    reqFinite('pip', pipDeg);
-    let line = `POS ${id} ${fmt(sg90Deg)} ${fmt(clamp(mcpDeg, 0, 115))} ${fmt(clamp(pipDeg, 0, 115))}`;
+    const invalid = posBoundsError({ sg90: sg90Deg, mcp: mcpDeg, pip: pipDeg });
+    if (invalid) throw new ArbiterError('INVALID_ARGUMENT', invalid);
+    let line = `POS ${id} ${fmt(sg90Deg)} ${fmt(mcpDeg)} ${fmt(pipDeg)}`;
     if (maxPwm !== undefined) {
       reqFinite('maxPwm', maxPwm);
       line += ` ${Math.round(clamp(maxPwm, 0, 1000))}`;
@@ -1244,6 +1255,12 @@ export class CommandArbiter {
   }
 
   // ---- P1: calibration --------------------------------------------------------------------------
+  //
+  // Permission matrix (docs/protocol_p1_contract.md, "Calibration permissions"):
+  //   calExit                     connected + local; allowed while DISARMED so JOG/NUDGE/MODE_CALIB can be cleaned up
+  //   calEnter, calCap, calSave   connected + local + ARMED (sensor inspect / capture / NVS save)
+  //   calNudge, startJog          connected + local + ARMED (physical motion; the UI adds Motion Unlock + MODE_CALIB)
+  //   stopJog                     never gated (release)
 
   private submitCal(
     id: NodeId,
@@ -1325,6 +1342,9 @@ export class CommandArbiter {
   calEnter(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
     this.requireLocal();
     reqAxis(axis);
+    reqNodeId(id);
+    this.requireConnected();
+    this.requireArmed();
     return this.submitCal(id, 'ENTER', `CAL ENTER ${id} ${axis}`, TIMING.CAL_TIMEOUT_MS, axis);
   }
 
@@ -1345,13 +1365,20 @@ export class CommandArbiter {
     return this.submitCal(id, 'NUDGE', `CAL NUDGE ${id} ${axis} ${pwm} ${ms}`, TIMING.CAL_TIMEOUT_MS, axis);
   }
 
-  calCap(id: NodeId, axis: CalAxis, angleDeg: 0 | 45 | 90 | 115): Promise<CalOutcome> {
+  /** `angleDeg` must be one of CAL_POINT_DEG_BY_AXIS[axis]; only a CAL_OK for that LUT slot resolves it. */
+  calCap(id: NodeId, axis: CalAxis, angleDeg: number): Promise<CalOutcome> {
     this.requireLocal();
     reqAxis(axis);
-    if (![0, 45, 90, 115].includes(angleDeg)) {
-      throw new ArbiterError('INVALID_ARGUMENT', 'CAP angle must be 0, 45, 90 or 115');
+    const point = calPointIndex(axis, angleDeg);
+    if (point < 0) {
+      throw new ArbiterError(
+        'INVALID_ARGUMENT',
+        `CAP angle on axis ${axis} must be one of ${CAL_POINT_DEG_BY_AXIS[axis].join(', ')}`,
+      );
     }
-    const point = [0, 45, 90, 115].indexOf(angleDeg);
+    reqNodeId(id);
+    this.requireConnected();
+    this.requireArmed();
     return this.submitCal(id, 'CAP', `CAL CAP ${id} ${axis} ${angleDeg}`, TIMING.CAL_TIMEOUT_MS, axis, point);
   }
 
@@ -1359,6 +1386,9 @@ export class CommandArbiter {
   calSave(id: NodeId, axis: CalAxis): Promise<CalOutcome> {
     this.requireLocal();
     reqAxis(axis);
+    reqNodeId(id);
+    this.requireConnected();
+    this.requireArmed();
     return this.submitCal(id, 'SAVE', `CAL SAVE ${id} ${axis}`, TIMING.CAL_SAVE_TIMEOUT_MS, axis);
   }
 

@@ -46,8 +46,8 @@ afterEach(() => {
 describe('connect, DISARMED and dynamic node map', () => {
   it('emits exact hub boot banners on connect', async () => {
     const r = await rig();
-    expect(r.lines[0]).toBe('[BOOT] robot_hand_3f hub v1.1.1 (proto 1)');
-    expect(r.lines[1]).toMatch(/^\[HUB\] ESP-NOW ready \| MAC 02:52:48:00:00:00 \| CH \d+ \| v1\.1\.1$/);
+    expect(r.lines[0]).toBe('[BOOT] robot_hand_3f hub v1.1.3 (proto 1)');
+    expect(r.lines[1]).toMatch(/^\[HUB\] ESP-NOW ready \| MAC 02:52:48:00:00:00 \| CH \d+ \| v1\.1\.3$/);
   });
 
   it('starts DISARMED, sends TELEM ALL, and populates the map from node ids', async () => {
@@ -134,12 +134,14 @@ describe('P2 POS / RAW coalescing and limits', () => {
     expect(sent(r, 'POS').at(-1)).toBe('POS 1 0 33 44 500');
   });
 
-  it('clamps mcp/pip to 0..115 and max_pwm to 0..1000, and rejects non-finite values', async () => {
+  it('rejects out-of-range angles without clamping, clamps only max_pwm, and rejects non-finite values', async () => {
     const r = await rig();
     r.arb.armMotion();
-    r.arb.pos(1, 10, -20, 200, 5000);
+    expect(() => r.arb.pos(1, 10, -20, 30)).toThrow(ArbiterError);
+    expect(() => r.arb.pos(1, 10, 20, 200)).toThrow(ArbiterError);
+    r.arb.pos(1, 10, 90, 115, 5000);
     await r.advance(100);
-    expect(sent(r, 'POS')[0]).toBe('POS 1 10 0 115 1000');
+    expect(sent(r, 'POS')).toEqual(['POS 1 10 90 115 1000']);
     r.arb.pos(1, 10, 20, 30, -5);
     await r.advance(100);
     expect(sent(r, 'POS')[1]).toBe('POS 1 10 20 30 0');
@@ -290,7 +292,7 @@ class SilentTransport implements ITransport {
 
 function telemLine(id: number): string {
   return (
-    `@TELEM id=${id} online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0.00 mcp=0.00 ` +
+    `@TELEM id=${id} online=1 proto=1 fw=v1.1.3 mode=IDLE cmd=IDLE flags=0x000F sg90=0.00 mcp=0.00 ` +
     'pip=0.00 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20'
   );
 }
@@ -316,7 +318,7 @@ describe('P1 per-node single in-flight tune scheduler', () => {
   it('serializes same-node tunes and lets other nodes proceed independently', async () => {
     const r = await rig();
     const a = track(r.arb.pid(1, 'A', 1, 2, 3));
-    const b = track(r.arb.lim(1, 'A', 5, 100));
+    const b = track(r.arb.lim(1, 'A', 5, 80));
     const c = track(r.arb.pwm(2, 'A', 10, 500));
     expect(sent(r, 'PID 1')).toHaveLength(1);
     expect(sent(r, 'LIM 1')).toHaveLength(0); // queued behind PID
@@ -327,7 +329,7 @@ describe('P1 per-node single in-flight tune scheduler', () => {
     await r.advance(50);
     expect(b.value?.result).toBe('ACK');
     expect(c.value?.result).toBe('ACK');
-    expect(r.mock.getNode(1)?.limMax[0]).toBe(100);
+    expect(r.mock.getNode(1)?.limMax[0]).toBe(80);
   });
 
   it('reports hub REJECTED and keeps going with the queue', async () => {
@@ -406,7 +408,7 @@ describe('P0 global E-STOP', () => {
     await r.advance(150); // learn which nodes are online from telemetry
     r.arb.armMotion();
     const a = track(r.arb.pid(1, 'A', 1, 2, 3));
-    const b = track(r.arb.lim(1, 'A', 5, 100));
+    const b = track(r.arb.lim(1, 'A', 5, 80));
     const c = track(r.arb.pwm(2, 'A', 1, 2));
     r.arb.pos(1, 0, 40, 40);
     const stop = track(r.arb.emergencyStop());
@@ -528,6 +530,8 @@ describe('P0 global E-STOP', () => {
 describe('P1 calibration', () => {
   it('CAL ENTER resolves ok on @CAL cmd=ENTER CAL_OK and enters CALIB', async () => {
     const r = await rig();
+    r.arb.armMotion();
+
     const e = track(r.arb.calEnter(1, 'A'));
     expect(r.mock.hostLines.at(-1)).toBe('CAL ENTER 1 A');
     expect(e.done).toBe(false);
@@ -539,6 +543,8 @@ describe('P1 calibration', () => {
   it('CAL ENTER on a failsafe-latched node yields ERR_BAD_STATE plus the exact hub error line', async () => {
     const r = await rig();
     r.mock.injectFailsafe(1);
+    r.arb.armMotion();
+
     const e = track(r.arb.calEnter(1, 'A'));
     await r.advance(100);
     expect(e.value).toMatchObject({ ok: false, status: 'ERR_BAD_STATE' });
@@ -550,6 +556,8 @@ describe('P1 calibration', () => {
 
   it('CAL ENTER times out at 800 ms when nothing answers', async () => {
     const { arb } = await silentRig();
+    arb.armMotion();
+
     const e = track(arb.calEnter(1, 'B'));
     await vi.advanceTimersByTimeAsync(790);
     expect(e.done).toBe(false);
@@ -559,7 +567,9 @@ describe('P1 calibration', () => {
 
   it('CAL SAVE gets 2500 ms while other CAL commands get 800 ms', async () => {
     const { arb } = await silentRig();
-    const cap = track(arb.calCap(1, 'A', 45));
+    arb.armMotion();
+
+    const cap = track(arb.calCap(1, 'A', 30));
     const sv = track(arb.calSave(1, 'A'));
     await vi.advanceTimersByTimeAsync(810);
     expect(cap.value?.status).toBe('TIMEOUT');
@@ -571,6 +581,8 @@ describe('P1 calibration', () => {
   it('a rejected CAL reply (rejectNextCal) is surfaced and never reported ok', async () => {
     const r = await rig();
     r.mock.rejectNextCal(1, 'ERR_SENSOR_FAIL');
+    r.arb.armMotion();
+
     const e = track(r.arb.calEnter(1, 'A'));
     await r.advance(10);
     expect(e.value).toMatchObject({ ok: false, status: 'ERR_SENSOR_FAIL' });
@@ -618,6 +630,8 @@ describe('P1 calibration', () => {
 
   it('CAL EXIT with the mock hub leaves CALIB and returns to IDLE', async () => {
     const r = await rig();
+    r.arb.armMotion();
+
     void r.arb.calEnter(1, 'A');
     await r.advance(100);
     const x = track(r.arb.calExit(1));
@@ -848,6 +862,8 @@ describe('failsafe latch', () => {
     const r = await rig();
     await r.advance(150);
     r.mock.injectFailsafe(2);
+    r.arb.armMotion();
+
     const bad = track(r.arb.calEnter(2, 'A'));
     await r.advance(100);
     expect(bad.value).toMatchObject({ ok: false, status: 'ERR_BAD_STATE' });
@@ -855,6 +871,8 @@ describe('failsafe latch', () => {
     await r.advance(60);
     expect(stop.value?.confirmed).toBe(true);
     expect(r.mock.getNode(2)?.latched).toBe(false);
+    r.arb.armMotion(); // the confirmed STOP disarmed the host
+
     const good = track(r.arb.calEnter(2, 'A'));
     await r.advance(100);
     expect(good.value).toMatchObject({ ok: true, status: 'CAL_OK' });
@@ -919,15 +937,19 @@ describe('admin command guard', () => {
     },
   );
 
-  it('sendRaw forces safety-relevant verbs through structured APIs but allows STATUS/SCAN/HELP/REBOOT', async () => {
+  it('sendRaw forces safety-relevant verbs through structured APIs, blocks SCAN/REBOOT and allows STATUS/HELP', async () => {
     const r = await rig();
     for (const line of ['POS 1 0 0 0', 'RAW 1 0 0', 'MODE 1 PID', 'STOP', 'CAL EXIT 1', 'SAVE 1', 'sgzero 1 0']) {
       expect(() => r.arb.sendRaw(line)).toThrow(/structured/i);
     }
-    for (const line of ['STATUS', 'scan', 'HELP', 'REBOOT 1']) {
+    for (const line of ['scan', 'REBOOT 1']) {
+      expect(() => r.arb.sendRaw(line)).toThrow(/admin/i);
+    }
+    for (const line of ['STATUS', 'HELP']) {
       await expect(r.arb.sendRaw(line)).resolves.toBeUndefined();
     }
-    expect(r.mock.hostLines.slice(-4)).toEqual(['STATUS', 'scan', 'HELP', 'REBOOT 1']);
+    expect(r.mock.hostLines.slice(-2)).toEqual(['STATUS', 'HELP']);
+    expect(r.mock.hostLines.filter((l) => /scan|reboot/i.test(l))).toEqual([]);
   });
 });
 
@@ -1154,6 +1176,8 @@ describe('remediation: CAL correlation, validation and store reset', () => {
 
   it('ignores a wrong-axis @CAL reply and accepts the matching axis', async () => {
     const { t, arb } = await silentRig();
+    arb.armMotion();
+
     const e = track(arb.calEnter(1, 'B'));
     t.emit(calLine('A', 'ENTER', 0));
     await vi.advanceTimersByTimeAsync(0);
@@ -1165,7 +1189,9 @@ describe('remediation: CAL correlation, validation and store reset', () => {
 
   it('ignores a wrong-slot CAP CAL_OK but still surfaces a CAP error status', async () => {
     const { t, arb } = await silentRig();
-    const cap = track(arb.calCap(1, 'A', 45)); // slot 1
+    arb.armMotion();
+
+    const cap = track(arb.calCap(1, 'A', 30)); // slot 1
     t.emit(calLine('A', 'CAP', 0)); // late reply for slot 0
     await vi.advanceTimersByTimeAsync(0);
     expect(cap.done).toBe(false);
@@ -1180,6 +1206,8 @@ describe('remediation: CAL correlation, validation and store reset', () => {
 
   it('STREAM frames never resolve a pending request', async () => {
     const { t, arb } = await silentRig();
+    arb.armMotion();
+
     const e = track(arb.calEnter(1, 'A'));
     t.emit(calLine('A', 'STREAM', 0));
     await vi.advanceTimersByTimeAsync(0);
@@ -1201,7 +1229,8 @@ describe('remediation: CAL correlation, validation and store reset', () => {
     arb.armMotion();
     expect(() => arb.pos(1, 1e100, 0, 0)).toThrow(ArbiterError);
     expect(() => arb.pos(1, -1e39, 0, 0)).toThrow(ArbiterError);
-    expect(() => arb.pos(1, 1e30, 0, 0)).not.toThrow();
+    expect(() => arb.pos(1, 1e30, 0, 0)).toThrow(ArbiterError); // finite float32, but outside the SG90 range
+    expect(() => arb.pos(1, 90, 0, 0)).not.toThrow();
     expect(() => arb.lim(1, 'A', 10, 10.00001)).toThrow(ArbiterError);
     expect(() => arb.lim(1, 'A', 10, 10.0001)).not.toThrow();
     expect(() => arb.pwm(1, 'A', 5, 4.99999)).toThrow(ArbiterError);
@@ -1212,7 +1241,7 @@ describe('remediation: CAL correlation, validation and store reset', () => {
     const store = new NodeStore();
     const frame = (online: number): ReturnType<typeof parseLine> =>
       parseLine(
-        `@TELEM id=1 online=${online} proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 ` +
+        `@TELEM id=1 online=${online} proto=1 fw=v1.1.3 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 ` +
           'pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20',
       );
     store.ingest(frame(1), 1000);
@@ -1269,9 +1298,11 @@ describe('remediation: mock hub contract alignment', () => {
 
   it('accepts CAL CAP when stopped and only sets the mask after the capture completes', async () => {
     const r = await rig();
+    r.arb.armMotion();
+
     void r.arb.calEnter(1, 'A');
     await r.advance(100);
-    const cap = track(r.arb.calCap(1, 'A', 45));
+    const cap = track(r.arb.calCap(1, 'A', 30));
     await r.advance(20);
     expect(r.mock.getNode(1)?.calMask).toBe(0); // not captured yet
     await r.advance(100);
@@ -1281,9 +1312,11 @@ describe('remediation: mock hub contract alignment', () => {
 
   it('CAL EXIT cancels a pending CAP and a pending NUDGE (no late CAL_OK)', async () => {
     const r = await rig();
+    r.arb.armMotion();
+
     void r.arb.calEnter(1, 'A');
     await r.advance(100);
-    void r.arb.calCap(1, 'A', 45);
+    void r.arb.calCap(1, 'A', 30);
     await r.advance(20);
     const exit = track(r.arb.calExit(1));
     await r.advance(300);
@@ -1306,6 +1339,8 @@ describe('remediation: mock hub contract alignment', () => {
   it('STOP cancels a pending CAL SAVE', async () => {
     const r = await rig();
     await r.advance(150);
+    r.arb.armMotion();
+
     void r.arb.calEnter(1, 'A');
     await r.advance(100);
     void r.arb.calSave(1, 'A');
@@ -1332,6 +1367,8 @@ describe('remediation: mock hub contract alignment', () => {
 
   it('a second NUDGE while one is in progress is refused with ERR_NOT_STOPPED', async () => {
     const r = await rig();
+    r.arb.armMotion();
+
     void r.arb.calEnter(1, 'A');
     await r.advance(100);
     await r.mock.sendLine('CAL NUDGE 1 A 200 100');
@@ -1430,6 +1467,8 @@ describe('second audit: stale replies, STOP waiters and event order', () => {
     const store = new NodeStore(() => Date.now());
     const arb = new CommandArbiter(t, { store });
     await arb.connect();
+    arb.armMotion();
+
     const e = track(arb.calEnter(1, 'A'));
     let seen: boolean | null = null;
     store.subscribe((n) => {
@@ -1514,24 +1553,27 @@ describe('second audit: CAL quarantine and serial backpressure', () => {
 
   it('a purged in-flight CAL reply before STOP does not confirm a retry; a post-STOP retry succeeds', async () => {
     const { t, arb } = await silentRig();
+    arb.armMotion();
     const old = track(arb.calEnter(1, 'A'));
     void arb.emergencyStop(1);
     await vi.advanceTimersByTimeAsync(0);
     expect(old.value).toMatchObject({ ok: false, status: 'PURGED' });
     t.emit('@TUNE id=1 cmd=STOP txn=1 result=ACK');
     await vi.advanceTimersByTimeAsync(0);
+    arb.armMotion();
     const retry = track(arb.calEnter(1, 'A'));
     t.emit(ENTER_OK);
     await vi.advanceTimersByTimeAsync(0);
     expect(retry.value).toMatchObject({ ok: true, status: 'CAL_OK' });
 
+    // CAL EXIT is the only CAL request possible before the node confirms STOP (re-arming is blocked until then).
     const { t: t2, arb: arb2 } = await silentRig();
-    const old2 = track(arb2.calEnter(1, 'A'));
+    const old2 = track(arb2.calExit(1));
     void arb2.emergencyStop(1);
     await vi.advanceTimersByTimeAsync(0);
     expect(old2.value?.status).toBe('PURGED');
-    const retry2 = track(arb2.calEnter(1, 'A')); // issued BEFORE the node confirmed STOP
-    t2.emit(ENTER_OK);
+    const retry2 = track(arb2.calExit(1)); // issued BEFORE the node confirmed STOP
+    t2.emit('@CAL id=1 axis=A cmd=EXIT status=CAL_OK code=0 mask=0 point=0 plane=0 bx=0 by=0 bz=0 deg=0');
     await vi.advanceTimersByTimeAsync(0);
     expect(retry2.done).toBe(false); // the late reply of the purged command is swallowed
   });
@@ -1552,6 +1594,8 @@ describe('second audit: CAL quarantine and serial backpressure', () => {
   it('a CAL reply cannot resolve a request whose frame has not been written yet', async () => {
     const { t, arb } = await silentRig();
     t.kind = 'serial';
+    arb.armMotion();
+
     t.stall = true;
     const e = track(arb.calEnter(1, 'A'));
     t.emit(ENTER_OK);
@@ -1619,14 +1663,16 @@ describe('second audit: mock hub CAL re-entry and PID limits', () => {
     expect(r.mock.getNode(1)?.calBusy).toBe(false);
     await r.advance(200);
     expect(r.mock.getNode(1)?.calBusy).toBe(false);
-    const cap = track(r.arb.calCap(1, 'A', 45));
+    const cap = track(r.arb.calCap(1, 'A', 30));
     await r.advance(150);
     expect(cap.value).toMatchObject({ ok: true, status: 'CAL_OK' });
   });
 
   it('CAL ENTER re-entry during a CAP or SAVE also clears calBusy', async () => {
-    for (const sub of ['CAP 1 A 45', 'SAVE 1 A']) {
+    for (const sub of ['CAP 1 A 30', 'SAVE 1 A']) {
       const r = await rig();
+      r.arb.armMotion();
+
       void r.arb.calEnter(1, 'A');
       await r.advance(100);
       await r.mock.sendLine('CAL ' + sub);
@@ -1687,7 +1733,7 @@ describe('second audit: mock hub CAL re-entry and PID limits', () => {
     expect(lim.value?.result).toBe('ACK');
     r.arb.armMotion();
     await r.arb.setMode(1, 'PID');
-    r.arb.pos(1, 0, 110, 0);
+    r.arb.pos(1, 0, 90, 0); // above lim_max: the node clamps to 60
     await r.advance(3000);
     const n = r.mock.getNode(1);
     expect(n?.pos[0]).toBeGreaterThan(55);

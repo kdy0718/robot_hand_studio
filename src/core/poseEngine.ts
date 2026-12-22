@@ -198,6 +198,21 @@ export class PoseEngine {
     this.current = { ...this.current, ...this.normalizeTargets(targets) };
   }
 
+  /**
+   * Re-base ONE finger without stopping the others: its current pose and remaining trajectory both become `target`
+   * (clamped), so an earlier destination can never be resumed. Ignored while E-STOP is latched.
+   */
+  setNodeCurrent(id: number, target: PoseTarget): void {
+    if (this.estopLatched) return;
+    const safe = this.normalizeTargets({ [id]: target })[id];
+    if (!safe) return;
+    this.current[id] = { ...safe };
+    if (this.trajectory) {
+      this.trajectory.from[id] = { ...safe };
+      this.trajectory.to[id] = { ...safe };
+    }
+  }
+
   /** Start a rate-limited move to a profile preset. Returns false if unknown or E-STOP latched. */
   startPreset(id: string, options: StartOptions = {}): boolean {
     const t = this.getPreset(id);
@@ -256,11 +271,15 @@ export class PoseEngine {
       for (const [k, to] of Object.entries(tr.to)) {
         const id = Number(k);
         const from = tr.from[id] ?? this.defaultTargetFor(id);
-        next[id] = {
-          sg90: from.sg90 + (to.sg90 - from.sg90) * p,
-          mcp: from.mcp + (to.mcp - from.mcp) * p,
-          pip: from.pip + (to.pip - from.pip) * p,
-        };
+        // Re-clamped: a floating-point overshoot past a joint limit would be rejected on the wire.
+        next[id] = clampTarget(
+          this.profile?.fingers.find((f) => f.nodeId === id),
+          {
+            sg90: from.sg90 + (to.sg90 - from.sg90) * p,
+            mcp: from.mcp + (to.mcp - from.mcp) * p,
+            pip: from.pip + (to.pip - from.pip) * p,
+          },
+        );
       }
       this.current = next;
       if (p >= 1) {

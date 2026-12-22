@@ -476,7 +476,7 @@ describe("arbiter control authority: switching to 'observe_only'", () => {
     const t = new WsStub();
     const arb = new CommandArbiter(t);
     await arb.connect();
-    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
+    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.3 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
     const sg = track<SgResult>(arb.sgzeroAndSave(1, 5));
     await vi.advanceTimersByTimeAsync(0);
     expect(t.sent).toContain('SGZERO 1 5');
@@ -509,7 +509,7 @@ describe("arbiter control authority: switching to 'observe_only'", () => {
     const arb = new CommandArbiter(t);
     await arb.connect();
     const a = track(arb.pid(1, 'A', 1, 2, 3)); // in flight
-    const b = track(arb.lim(1, 'A', 5, 100)); // queued behind it
+    const b = track(arb.lim(1, 'A', 5, 80)); // queued behind it
     const c = track(arb.pwm(1, 'A', 10, 500)); // queued behind it
     await vi.advanceTimersByTimeAsync(0);
     arb.setControlAuthority('observe_only');
@@ -551,7 +551,7 @@ describe("arbiter control authority: P0 E-STOP and return to 'local'", () => {
     const t = new WsStub();
     const arb = new CommandArbiter(t);
     await arb.connect();
-    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
+    t.emit('@TELEM id=1 online=1 proto=1 fw=v1.1.3 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20');
     void arb.pid(1, 'A', 1, 2, 3);
     arb.setControlAuthority('observe_only');
     const stop = track(arb.emergencyStop());
@@ -716,7 +716,7 @@ describe('observe_only handoff under transport backpressure', () => {
     const first = track(arb.pid(1, 'A', 1, 2, 3));
     await flush();
     t.release(); // first is on the wire
-    const second = track(arb.lim(1, 'A', 5, 100)); // queued behind it
+    const second = track(arb.lim(1, 'A', 5, 80)); // queued behind it
     arb.setControlAuthority('observe_only');
     await flush();
     expect(second.value).toMatchObject({ result: 'PURGED' });
@@ -943,7 +943,7 @@ describe('re-entrant setControlAuthority keeps causal order', () => {
 
 describe('a STOP that timed out while still queued is quarantined once it is written', () => {
   const TELEM_1 =
-    '@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20';
+    '@TELEM id=1 online=1 proto=1 fw=v1.1.3 mode=IDLE cmd=IDLE flags=0x000F sg90=0 mcp=0 pip=0 pwma=0 pwmb=0 txn=0 rssi=-60 per=0.0 age=20';
   const PAST_TTL = TIMING.STOP_HOST_TIMEOUT_MS + TIMING.STALE_TTL_MS + 1000;
 
   async function scenario(firstTarget: 'ALL' | 1) {

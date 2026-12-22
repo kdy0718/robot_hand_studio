@@ -20,8 +20,8 @@ import { RawCLI } from './ui/RawCLI';
 import { RealtimeGraph } from './ui/RealtimeGraph';
 import { el } from './ui/dom';
 import { HardwareSession } from './ui/hardwareSession';
-import { PoseStreamer, type TelemetryAngles } from './ui/poseStreamer';
-import { isTelemFresh } from './ui/uiGating';
+import { PoseStreamer, splitControllable, type TelemetryAngles } from './ui/poseStreamer';
+import { STALE_TELEM_MS, isTelemFresh } from './ui/uiGating';
 
 const PROFILES = [
   { id: '3f_human', label: '3F Human', path: 'profiles/3f_human.json' },
@@ -83,6 +83,34 @@ async function main(): Promise<void> {
     if (viewerMode === 'twin') viewer.setGhostTarget(destination);
   };
 
+  /** Connected fingers currently offline / stale / faulted. */
+  const blocked = new Set<number>();
+  /**
+   * While a finger is blocked its old destination is forgotten; when it recovers, live angles replace it (all three
+   * joints), so moving one slider afterwards cannot resend a previous target.
+   */
+  const syncBlockedNodes = (): void => {
+    if (!session.connected) return blocked.clear();
+    const now = performance.now();
+    for (const f of profile.fingers) {
+      const id = f.nodeId;
+      const gate = session.getNodeGate(id, now);
+      const healthy = gate.online && gate.fresh && !gate.failsafe && !gate.stall;
+      if (!healthy) {
+        blocked.add(id);
+        continue;
+      }
+      if (!blocked.delete(id)) continue;
+      const n = session.store.get(id);
+      if (!n) continue;
+      streamer.adoptNode(id, { sg90: n.sg90, mcp: n.mcp, pip: n.pip });
+      const current = poseEngine.getCurrent()[id];
+      if (current) destination = { ...destination, [id]: current };
+      refreshGhost();
+      table.syncTargets();
+    }
+  };
+
   // ---- Tab 1: Control & Twin ----------------------------------------------------------------------
   const controlPanel = shell.panels.control;
   const poseHost = el('div', 'section');
@@ -98,6 +126,10 @@ async function main(): Promise<void> {
     getDestination: (id) => destination[id],
     setTarget: (id, target: PoseTarget) => {
       if (!canDrivePose()) return say('Motion controls are disabled (observe-only, DISARMED or E-STOP)', true);
+      if (session.connected) {
+        const gate = session.getNodeGate(id);
+        if (!gate.canControl) return say(`F${id} is not controllable (${gate.blockReason})`, true);
+      }
       // Validate with the engine FIRST: a rejected target must not mutate destination / streamer.
       if (!poseEngine.startTarget({ [id]: target })) return say('Target rejected', true);
       destination = { ...destination, [id]: target };
@@ -108,7 +140,16 @@ async function main(): Promise<void> {
 
   const applyTargets = (t: PoseTargets): boolean => {
     if (!canDrivePose()) return false;
-    const next = cloneTargets(t);
+    let next = cloneTargets(t);
+    if (session.connected) {
+      const { allowed, skipped } = splitControllable(next, (id) => session.canControlNode(id));
+      if (skipped.length > 0) {
+        const names = skipped.map((id) => `F${id} (${session.getNodeGate(id).blockReason})`);
+        say(`Pose skipped ${names.join(', ')}`, true);
+      }
+      if (Object.keys(allowed).length === 0) return false;
+      next = allowed;
+    }
     if (!poseEngine.startTarget(next)) return false;
     destination = { ...destination, ...next };
     streamer.markTargeted(Object.keys(next).map(Number));
@@ -142,6 +183,8 @@ async function main(): Promise<void> {
         return false;
       }
       profile = loaded;
+      session.setProfileLimits(loaded.fingers);
+      blocked.clear();
       poseEngine.setProfile(loaded);
       for (const [name, targets] of customMap()) poseEngine.setCustom(name, cloneTargets(targets)); // restore this profile's saved poses
       destination = poseEngine.getCurrent();
@@ -275,8 +318,16 @@ async function main(): Promise<void> {
     poseEditor.syncConnectionState(); // never rebuild the dropdowns on every session event
   });
 
+  // Every @TELEM is checked too: the rAF loop pauses in a hidden tab, and a fault or gap there must not be missed.
+  const unsubNodes = session.subscribeNodeEvents((ev) => {
+    if (ev.kind !== 'telem') return;
+    if ((ev.state.dtMs ?? 0) > STALE_TELEM_MS) blocked.add(ev.nodeId);
+    syncBlockedNodes();
+  });
+
   const cfgErr = session.configure('mock', profile.fingers.map((f) => f.nodeId));
   if (cfgErr) say(cfgErr, true);
+  session.setProfileLimits(profile.fingers);
   table.setProfile(profile);
   viewer.setProfile(profile);
   for (const f of profile.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
@@ -307,6 +358,7 @@ async function main(): Promise<void> {
         if (sinceSampleMs >= SAMPLE_INTERVAL_MS) {
           const stepDt = Math.min(sinceSampleMs, 100); // never let one step exceed the speed-limit window
           sinceSampleMs = 0;
+          syncBlockedNodes(); // before step(): a recovered finger is re-based before anything can be streamed
           const pose = streamer.step(stepDt); // streams to pos() only while live (connected + local + ARMED)
           statusMap.clear();
           for (const f of profile.fingers) {
@@ -327,6 +379,7 @@ async function main(): Promise<void> {
       }
       if (sinceUiMs >= UI_INTERVAL_MS) {
         sinceUiMs = 0;
+        syncBlockedNodes(); // also outside the twin tab, so a fault seen from Layout Lab still drops old destinations
         table.update(nowMs);
         estopBar.refresh();
       }
@@ -351,6 +404,7 @@ async function main(): Promise<void> {
     cancelAnimationFrame(rafId);
     resizeObserver.disconnect();
     unsubSession();
+    unsubNodes();
     estopBar.dispose();
     lab.dispose();
     session.dispose();

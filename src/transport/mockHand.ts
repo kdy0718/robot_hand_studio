@@ -1,12 +1,16 @@
-// Lightweight virtual hub + multi-node simulator following docs/protocol_p1_contract.md (v1.1.1).
+// Lightweight virtual hub + multi-node simulator following docs/protocol_p1_contract.md (v1.1.3).
 // Runs on a virtual clock advanced by step(dtMs); optional auto-stepping uses setInterval(10 ms).
 
 import {
+  AXIS_MAX_DEG,
+  CAL_POINT_DEG_BY_AXIS,
   CAL_STATUS_NAMES,
   HUB_MAX_LINE_BYTES,
   MAX_NODE_ID,
   MIN_NODE_ID,
   STATUS_FLAGS,
+  calPointIndex,
+  posBoundsError,
   type CalCmd,
   type CalStatus,
   type NodeMode,
@@ -14,11 +18,11 @@ import {
 } from '../protocol/types';
 import { validateOutgoingLine, type ITransport, type SendOptions, type Unsubscribe } from './types';
 
-export const MOCK_FW = 'v1.1.1';
+export const MOCK_HUB_FW = 'v1.1.3';
+export const MOCK_NODE_FW = 'v1.1.3';
 export const TICK_MS = 10;
 const TELEM_PERIOD_MS = 100;
 const SOFT_MIN = 0;
-const SOFT_MAX = 115;
 const ENCODER = new TextEncoder();
 
 export type AxisIdx = 0 | 1;
@@ -187,8 +191,8 @@ export class MockHandTransport implements ITransport {
     this.resetSim();
     this.connected = true;
     // The hub prints its banners at boot, before any host command can be answered.
-    this.emit(`[BOOT] robot_hand_3f hub ${MOCK_FW} (proto 1)`);
-    this.emit(`[HUB] ESP-NOW ready | MAC 02:52:48:00:00:00 | CH 1 | ${MOCK_FW}`);
+    this.emit(`[BOOT] robot_hand_3f hub ${MOCK_HUB_FW} (proto 1)`);
+    this.emit(`[HUB] ESP-NOW ready | MAC 02:52:48:00:00:00 | CH 1 | ${MOCK_HUB_FW}`);
     if (this.autoStep && typeof setInterval === 'function') {
       this.interval = setInterval(() => this.step(TICK_MS), TICK_MS);
     }
@@ -331,15 +335,16 @@ export class MockHandTransport implements ITransport {
     } else if (n.mode === 'RAW') {
       for (const i of [0, 1] as const) {
         let pwm = n.raw[i];
+        const max = AXIS_MAX_DEG[AXIS_NAMES[i]];
         const next = n.pos[i] + (pwm / 1000) * 90 * (d / 1000);
-        n.pos[i] = clamp(next, SOFT_MIN, SOFT_MAX);
-        if ((n.pos[i] <= SOFT_MIN && pwm < 0) || (n.pos[i] >= SOFT_MAX && pwm > 0)) pwm = 0;
+        n.pos[i] = clamp(next, SOFT_MIN, max);
+        if ((n.pos[i] <= SOFT_MIN && pwm < 0) || (n.pos[i] >= max && pwm > 0)) pwm = 0;
         n.pwm[i] = pwm;
       }
     } else if (n.mode === 'CALIB') {
       if (this.now >= n.jogUntil) n.jogPwm = 0;
       const i = n.calAxis;
-      n.pos[i] = clamp(n.pos[i] + (n.jogPwm / 450) * 60 * (d / 1000), SOFT_MIN, SOFT_MAX);
+      n.pos[i] = clamp(n.pos[i] + (n.jogPwm / 450) * 60 * (d / 1000), SOFT_MIN, AXIS_MAX_DEG[AXIS_NAMES[i]]);
       n.pwm[i] = n.jogPwm;
     }
   }
@@ -371,7 +376,7 @@ export class MockHandTransport implements ITransport {
         {
           id, mode: 'IDLE', cmd: 'IDLE', latched: false, pos: [0, 0], target: [0, 0], sg90: 0,
           sg90Target: 0, maxPwm: 1000, pwm: [0, 0], raw: [0, 0], stall: [false, false],
-          calValid: [true, true], limMin: [SOFT_MIN, SOFT_MIN], limMax: [SOFT_MAX, SOFT_MAX],
+          calValid: [true, true], limMin: [SOFT_MIN, SOFT_MIN], limMax: [AXIS_MAX_DEG.A, AXIS_MAX_DEG.B],
           calBusy: false, sgZero: 0, savedSgZero: 0, lastTxn: 0, tuneErr: false, calAxis: 0, calMask: 0,
           calPoint: 0, jogPwm: 0, jogUntil: 0, queue: [], inFlight: null,
         },
@@ -407,7 +412,7 @@ export class MockHandTransport implements ITransport {
     if (!n) return;
     const flags = '0x' + this.flagsOf(n).toString(16).toUpperCase().padStart(4, '0');
     this.emit(
-      `@TELEM id=${id} online=1 proto=1 fw=${MOCK_FW} mode=${this.reportedMode(n)} cmd=${n.cmd} ` +
+      `@TELEM id=${id} online=1 proto=1 fw=${MOCK_NODE_FW} mode=${this.reportedMode(n)} cmd=${n.cmd} ` +
         `flags=${flags} sg90=${n.sg90.toFixed(2)} mcp=${n.pos[0].toFixed(2)} pip=${n.pos[1].toFixed(2)} ` +
         `pwma=${Math.round(n.pwm[0])} pwmb=${Math.round(n.pwm[1])} txn=${n.lastTxn} rssi=-60 per=0.0 age=20`,
     );
@@ -475,15 +480,15 @@ export class MockHandTransport implements ITransport {
 
   private cmdStatus(t: string[]): void {
     if (t.length !== 1) return this.emit('ERR: usage STATUS');
-    this.emit(`--- HUB ${MOCK_FW} (proto 1) | CH 1 | uptime ${Math.floor(this.now / 1000)}s ---`);
+    this.emit(`--- HUB ${MOCK_HUB_FW} (proto 1) | CH 1 | uptime ${Math.floor(this.now / 1000)}s ---`);
     for (let id = MIN_NODE_ID; id <= MAX_NODE_ID; id++) {
       const n = this.nodes.get(id);
       if (!n) {
-        this.emit(`[F${id}] OFFLINE | ${MOCK_FW} P0 | RSSI:0dBm | PER:0.0% | SENS:NONE | FS:0 | AGE:0ms`);
+        this.emit(`[F${id}] OFFLINE | ${MOCK_NODE_FW} P0 | RSSI:0dBm | PER:0.0% | SENS:NONE | FS:0 | AGE:0ms`);
         continue;
       }
       this.emit(
-        `[F${id}] ONLINE | ${MOCK_FW} P1 | ${this.reportedMode(n)} | MCP:${n.pos[0].toFixed(2)} ` +
+        `[F${id}] ONLINE | ${MOCK_NODE_FW} P1 | ${this.reportedMode(n)} | MCP:${n.pos[0].toFixed(2)} ` +
           `PIP:${n.pos[1].toFixed(2)} SG:${n.sg90.toFixed(2)} | PWM:${Math.round(n.pwm[0])}/${Math.round(n.pwm[1])} | ` +
           `RSSI:-60dBm | PER:0.0% | SENS:OK | FS:${n.latched ? 1 : 0} | AGE:20ms`,
       );
@@ -521,10 +526,11 @@ export class MockHandTransport implements ITransport {
     if (id === null || sg === null || mcp === null || pip === null || mx === null || mx < 0 || mx > 1000) {
       return this.emit(usage);
     }
+    if (posBoundsError({ sg90: sg, mcp, pip }) !== null) return this.emit(usage); // never clamped
     const n = this.nodes.get(id);
     if (n) {
       n.sg90Target = sg;
-      n.target = [clamp(mcp, SOFT_MIN, SOFT_MAX), clamp(pip, SOFT_MIN, SOFT_MAX)];
+      n.target = [mcp, pip];
       n.maxPwm = mx;
     }
     this.emit(`POS F${id} sg90=${sg} mcp=${mcp} pip=${pip} (needs MODE ${id} PID)`);
@@ -600,7 +606,9 @@ export class MockHandTransport implements ITransport {
       }
       case 'LIM': {
         const a = fl(3, 2);
-        if (t.length !== 5 || axis === null || !a || !(a[0] >= 0 && a[0] < a[1] && a[1] <= SOFT_MAX)) return null;
+        if (t.length !== 5 || axis === null || !a || !(a[0] >= 0 && a[0] < a[1] && a[1] <= AXIS_MAX_DEG[AXIS_NAMES[axis]])) {
+          return null;
+        }
         return { axis, args: a };
       }
       case 'STALL': {
@@ -743,7 +751,8 @@ export class MockHandTransport implements ITransport {
   private cmdCal(t: string[]): void {
     const usage =
       'ERR: usage CAL ENTER <id> <A|B> | EXIT <id> | JOG <id> <A|B> <pwm> | NUDGE <id> <A|B> <pwm> <ms> | ' +
-      'CAP <id> <A|B> <0|45|90|115> | SAVE <id> <A|B>';
+      `CAP <id> A <${CAL_POINT_DEG_BY_AXIS.A.join('|')}> | CAP <id> B <${CAL_POINT_DEG_BY_AXIS.B.join('|')}> | ` +
+      'SAVE <id> <A|B>';
     const sub = t[1]?.toUpperCase() as CalCmd | undefined;
     const id = pNodeId(t[2]);
     if (!sub || id === null) return this.emit(usage);
@@ -768,7 +777,7 @@ export class MockHandTransport implements ITransport {
         break;
       case 'CAP': {
         const a = pInt(t[4]);
-        slot = a === null ? -1 : [0, 45, 90, 115].indexOf(a);
+        slot = a === null || axis === null ? -1 : calPointIndex(AXIS_NAMES[axis], a);
         ok = exact(5) && axis !== null && slot >= 0;
         break;
       }

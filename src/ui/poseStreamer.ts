@@ -3,11 +3,30 @@
 // the hand: seedFromTelemetry() copies the live angles into the engine first, so the first streamed pose equals reality.
 
 import type { PoseEngine } from '../core/poseEngine';
-import type { PoseTargets } from '../core/profileSchema';
+import type { PoseTarget, PoseTargets } from '../core/profileSchema';
 
 export interface StreamPort {
   isLive(): boolean;
+  /** False while this node is offline, stale, in FAILSAFE or stalled: it is then never streamed. */
+  canControlNode(id: number): boolean;
+  /** Optional bounds check: a reason means the target must be dropped, not retried. */
+  validateTarget?(id: number, target: PoseTarget): string | null;
   pos(id: number, sg90: number, mcp: number, pip: number): Promise<boolean>;
+}
+
+/** Splits pose targets into controllable nodes and skipped node ids. */
+export function splitControllable(
+  targets: PoseTargets,
+  can: (id: number) => boolean,
+): { allowed: PoseTargets; skipped: number[] } {
+  const allowed: PoseTargets = {};
+  const skipped: number[] = [];
+  for (const [k, t] of Object.entries(targets)) {
+    const id = Number(k);
+    if (can(id)) allowed[id] = t;
+    else skipped.push(id);
+  }
+  return { allowed, skipped };
 }
 
 export interface TelemetryAngles {
@@ -65,8 +84,35 @@ export class PoseStreamer {
     }
   }
 
+  /** True while the node is seeded or explicitly targeted. */
+  isTracked(id: number): boolean {
+    return this.targeted.has(id) || this.lastSent.has(id);
+  }
+
+  /** Re-bases one node on its live angles without targeting it: nothing is sent until new user input. */
+  adoptNode(id: number, angles: PoseTarget): void {
+    this.engine.setNodeCurrent(id, { sg90: angles.sg90, mcp: angles.mcp, pip: angles.pip });
+    this.targeted.delete(id);
+    const cur = this.engine.getCurrent()[id];
+    if (cur) this.lastSent.set(id, key(cur));
+  }
+
+  /** Forgets a node and freezes its playback, so its old target is never replayed. */
+  private drop(id: number): void {
+    this.targeted.delete(id);
+    this.lastSent.delete(id);
+    const cur = this.engine.getCurrent()[id];
+    if (cur) this.engine.setNodeCurrent(id, cur);
+  }
+
   /** Advances the engine; streams changed targets when live. Returns the engine pose. */
   step(dtMs: number): PoseTargets {
+    // Blocked nodes are dropped BEFORE the engine advances, so they freeze at the last streamed pose.
+    if (this.port.isLive()) {
+      for (const id of new Set([...this.targeted, ...this.lastSent.keys()])) {
+        if (!this.port.canControlNode(id)) this.drop(id);
+      }
+    }
     const pose = this.engine.step(dtMs);
     if (!this.port.isLive()) return pose;
     for (const [k, t] of Object.entries(pose)) {
@@ -74,6 +120,10 @@ export class PoseStreamer {
       if (!this.lastSent.has(id) && !this.targeted.has(id)) continue; // never stream an unseeded, untargeted node
       const sig = key(t);
       if (this.lastSent.get(id) === sig) continue;
+      if (this.port.validateTarget?.(id, t)) {
+        this.drop(id);
+        continue;
+      }
       const callGen = this.gen;
       this.lastSent.set(id, sig);
       this.sentCount++;

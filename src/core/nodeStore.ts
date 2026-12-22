@@ -38,9 +38,22 @@ export interface NodeState {
   dtMs: number | null;
   lastCal: CalLine | null;
   lastTune: TuneLine | null;
+  /** Arrival time (ms) and store-wide sequence number of the latest @CAL / @TUNE; null / 0 if none yet. */
+  lastCalMs: number | null;
+  lastCalSeq: number;
+  lastTuneMs: number | null;
+  lastTuneSeq: number;
+  /** Store-wide sequence number of the latest @TELEM; 0 if none yet. */
+  telemSeq: number;
 }
 
 export type NodeStoreListener = (state: NodeState) => void;
+
+/** One real ingested line. `seq` is monotonic per store; `line` is the frame itself, `state` the live node. */
+export type NodeStoreEvent =
+  | { kind: 'telem'; nodeId: NodeId; seq: number; atMs: number; line: TelemLine; state: NodeState }
+  | { kind: 'cal'; nodeId: NodeId; seq: number; atMs: number; line: CalLine; state: NodeState }
+  | { kind: 'tune'; nodeId: NodeId; seq: number; atMs: number; line: TuneLine; state: NodeState };
 
 export function defaultNodeLabel(id: NodeId): string {
   return `F${id}`;
@@ -53,6 +66,12 @@ export class NodeStore {
   private readonly nodes = new Map<NodeId, NodeState>();
   private readonly labels = new Map<NodeId, string>();
   private readonly listeners = new Set<NodeStoreListener>();
+  private readonly eventListeners = new Set<(ev: NodeStoreEvent) => void>();
+  private readonly pendingEvents: NodeStoreEvent[] = [];
+  private dispatchingEvents = false;
+  /** Never reset (not even by clear()), so a consumer can always discard older events. */
+  private seq = 0;
+  private lastEventMs = 0;
 
   constructor(private readonly clock: () => number = defaultClock) {}
 
@@ -82,6 +101,12 @@ export class NodeStore {
     return () => this.listeners.delete(cb);
   }
 
+  /** Event stream: exactly one event per ingested @TELEM / @CAL / @TUNE line (never for labels or offline marking). */
+  subscribeEvents(cb: (ev: NodeStoreEvent) => void): () => void {
+    this.eventListeners.add(cb);
+    return () => this.eventListeners.delete(cb);
+  }
+
   /** Dynamic ID-to-label registry. Applies to existing and future nodes. */
   setLabel(id: NodeId, label: string): void {
     this.labels.set(id, label);
@@ -99,8 +124,8 @@ export class NodeStore {
   /** Dispatches a parsed line; unrelated kinds are ignored. */
   ingest(line: ParsedLine, atMs?: number): void {
     if (line.kind === 'telem') this.applyTelem(line, atMs);
-    else if (line.kind === 'cal') this.applyCal(line);
-    else if (line.kind === 'tune') this.applyTune(line);
+    else if (line.kind === 'cal') this.applyCal(line, atMs);
+    else if (line.kind === 'tune') this.applyTune(line, atMs);
   }
 
   applyTelem(t: TelemLine, atMs?: number): NodeState {
@@ -132,21 +157,35 @@ export class NodeStore {
     n.per = t.per;
     n.age = t.age;
     n.extras = { ...t.extras };
+    const s = this.stamp(now);
+    n.telemSeq = s.seq;
+    this.queueEvent({ kind: 'telem', nodeId: t.id, ...s, line: t, state: n });
     this.emit(n);
+    this.flushEvents();
     return n;
   }
 
-  applyCal(c: CalLine): NodeState {
+  applyCal(c: CalLine, atMs?: number): NodeState {
     const n = this.ensure(c.id);
+    const s = this.stamp(atMs ?? this.clock());
     n.lastCal = c;
+    n.lastCalMs = s.atMs;
+    n.lastCalSeq = s.seq;
+    this.queueEvent({ kind: 'cal', nodeId: c.id, ...s, line: c, state: n });
     this.emit(n);
+    this.flushEvents();
     return n;
   }
 
-  applyTune(t: TuneLine): NodeState {
+  applyTune(t: TuneLine, atMs?: number): NodeState {
     const n = this.ensure(t.id);
+    const s = this.stamp(atMs ?? this.clock());
     n.lastTune = t;
+    n.lastTuneMs = s.atMs;
+    n.lastTuneSeq = s.seq;
+    this.queueEvent({ kind: 'tune', nodeId: t.id, ...s, line: t, state: n });
     this.emit(n);
+    this.flushEvents();
     return n;
   }
 
@@ -191,10 +230,44 @@ export class NodeStore {
         dtMs: null,
         lastCal: null,
         lastTune: null,
+        lastCalMs: null,
+        lastCalSeq: 0,
+        lastTuneMs: null,
+        lastTuneSeq: 0,
+        telemSeq: 0,
       };
       this.nodes.set(id, n);
     }
     return n;
+  }
+
+  /** Next sequence number with a non-decreasing timestamp. */
+  private stamp(atMs: number): { seq: number; atMs: number } {
+    if (atMs > this.lastEventMs) this.lastEventMs = atMs;
+    return { seq: ++this.seq, atMs: this.lastEventMs };
+  }
+
+  private queueEvent(ev: NodeStoreEvent): void {
+    if (this.eventListeners.size > 0) this.pendingEvents.push(ev);
+  }
+
+  /** FIFO delivery: a re-entrant ingest from a subscriber never reorders events for later subscribers. */
+  private flushEvents(): void {
+    if (this.dispatchingEvents) return;
+    this.dispatchingEvents = true;
+    try {
+      for (let ev = this.pendingEvents.shift(); ev; ev = this.pendingEvents.shift()) {
+        for (const cb of [...this.eventListeners]) {
+          try {
+            cb(ev);
+          } catch {
+            /* subscriber errors must not corrupt the store */
+          }
+        }
+      }
+    } finally {
+      this.dispatchingEvents = false;
+    }
   }
 
   private emit(n: NodeState): void {

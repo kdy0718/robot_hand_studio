@@ -194,7 +194,7 @@ describe('HardwareSession facade (mock hub, single ingest, safety sequences)', (
     await s.setAuthority('observe_only');
     expect(await s.pos(1, 0, 10, 10)).toBe(false);
     expect(await s.armMotion()).toBe(false);
-    expect(await s.idle('ALL')).toBe(false);
+    expect(await s.idle('ALL')).toMatchObject({ sent: false, confirmed: false });
     expect(msgs.some((m) => /OBSERVE_ONLY/.test(m))).toBe(true);
     const p = s.emergencyStop();
     expect(mockOf(s).hostLines).toContain('STOP');
@@ -269,26 +269,29 @@ describe('HardwareSession facade (mock hub, single ingest, safety sequences)', (
   });
 
   it('IDLE / ALL IDLE during the flush wait aborts the pending MODE PID / RAW (never sent after IDLE)', async () => {
+    // idle() waits through the same injected sleep, so each hook must fire only once.
+    const once = (fn: () => void): (() => Promise<void>) => {
+      let done = false;
+      return async () => {
+        if (done) return;
+        done = true;
+        fn();
+      };
+    };
     let a!: HardwareSession;
-    a = mk(async () => {
-      void a.idle(1);
-    });
+    a = mk(once(() => void a.idle(1)));
     await armed(a);
     expect(await a.enterPid(1)).toBe(false);
     expect(mockOf(a).hostLines).not.toContain('MODE 1 PID');
 
     let b!: HardwareSession;
-    b = mk(async () => {
-      void b.idle('ALL');
-    });
+    b = mk(once(() => void b.idle('ALL')));
     await armed(b);
     expect(await b.enterRaw(2)).toBe(false);
     expect(mockOf(b).hostLines).not.toContain('MODE 2 RAW');
 
     let c!: HardwareSession;
-    c = mk(async () => {
-      void c.idle('ALL');
-    });
+    c = mk(once(() => void c.idle('ALL')));
     await armed(c);
     expect(await c.allPid([1, 2, 3])).toBe(false);
     expect(mockOf(c).hostLines.filter((l) => /^MODE \d PID$/.test(l))).toEqual([]);
@@ -673,6 +676,7 @@ describe('PoseStreamer / PoseEngine streaming rules', () => {
       isLive() {
         return this.live;
       },
+      canControlNode: () => true,
       pos: async (id: number, a: number, b: number, c: number) => {
         sent.push(`${id}:${a}/${b}/${c}`);
         return true;
@@ -704,6 +708,7 @@ describe('PoseStreamer / PoseEngine streaming rules', () => {
     const sent: string[] = [];
     const port = {
       isLive: () => true,
+      canControlNode: () => true,
       pos: async (id: number, a: number, b: number, c: number) => {
         sent.push(`${id}:${a}/${b}/${c}`);
         return answers.shift() ?? true;
@@ -730,6 +735,7 @@ describe('PoseStreamer / PoseEngine streaming rules', () => {
     const sent2: string[] = [];
     const port2 = {
       isLive: () => true,
+      canControlNode: () => true,
       pos: (id: number) => {
         sent2.push(String(id));
         return new Promise<boolean>((r) => {

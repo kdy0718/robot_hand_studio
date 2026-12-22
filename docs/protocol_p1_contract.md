@@ -1,6 +1,7 @@
-# Protocol P1 Contract - firmware v1.1.1
+# Protocol P1 Contract - firmware Main v1.1.3 / Sub v1.1.3
 
-This document is the ground-truth ASCII serial contract for `robot_hand_3f` firmware `v1.1.1`.
+This document is the ground-truth ASCII serial contract for `robot_hand_3f` firmware Main `v1.1.3` /
+Sub `v1.1.3`. `PROTOCOL_VERSION = 1` (`P1`) is frozen: `v1.1.3` changes no wire packet.
 It is derived from the repository protocol, hub CLI, hub communications, node motor-control, calibration
 GUI, and calibration documentation. It describes the public hub USB-CDC CLI and machine-readable hub
 output. The ESP-NOW packed-wire structures are included only where needed to interpret ASCII behavior.
@@ -31,8 +32,8 @@ output. The ESP-NOW packed-wire structures are included only where needed to int
 Exact hub boot prefixes:
 
 ```text
-[BOOT] robot_hand_3f hub v1.1.1 (proto 1)
-[HUB] ESP-NOW ready | MAC 02:52:48:00:00:00 | CH <1-13> | v1.1.1
+[BOOT] robot_hand_3f hub v1.1.3 (proto 1)
+[HUB] ESP-NOW ready | MAC 02:52:48:00:00:00 | CH <1-13> | v1.1.3
 ```
 
 The ESP-NOW line instead begins `[HUB] ESP-NOW INIT ERROR | ...` when radio initialization fails.
@@ -40,7 +41,7 @@ The ESP-NOW line instead begins `[HUB] ESP-NOW INIT ERROR | ...` when radio init
 Exact node boot prefixes:
 
 ```text
-[BOOT] robot_hand_3f node v1.1.1 (proto 1)
+[BOOT] robot_hand_3f node v1.1.3 (proto 1)
 [BOOT] NVS config loaded (finger_id=<1-5>)
 [BOOT] motor_cfg loaded | cal A=<0|1> B=<0|1>
 ```
@@ -50,8 +51,10 @@ When node state is absent, the corresponding NVS text is `defaults in use`.
 ## 2. Versioning & Extensibility
 
 - `PROTOCOL_VERSION = 1`.
-- `MAIN_FW_VER = "v1.1.1"`.
-- `SUB_FW_VER = "v1.1.1"`.
+- `MAIN_FW_VER = "v1.1.3"`.
+- `SUB_FW_VER = "v1.1.3"`.
+- Do not mix `v1.1.1` hardware with `v1.1.2`/`v1.1.3`: the SG90 coordinate convention and MCP LUT
+  angles differ.
 - Hub telemetry version fields are:
   - `proto=<unsigned>`: protocol version carried by the node.
   - `fw=<text>`: node firmware string, NUL padded in the wire packet to 8 bytes.
@@ -85,7 +88,7 @@ For forward-compatible `v1.1.x` clients:
   finger 1 is always MCP only or hardcode finger count to three. Future 5-finger/wrist modules should
   be represented by a dynamic ID-to-label registry; it must use packet `node_id`/ASCII `id` rather
   than array index as identity. Only after firmware and protocol affordances expand beyond
-  `MAX_FINGERS=5` may studios treat IDs above 5 as valid; in v1.1.1, hub CLI IDs and node IDs are
+  `MAX_FINGERS=5` may studios treat IDs above 5 as valid; in v1.1.3, hub CLI IDs and node IDs are
   strictly `1..5`.
 
 ## 3. Hub -> Host Messages
@@ -93,7 +96,7 @@ For forward-compatible `v1.1.x` clients:
 ### `@TELEM`
 
 Telemetered only with `TELEM <id|ALL|OFF>` or in the 1 Hz dashboard when `DASH ON`.
-Each line is emitted at the requested 100 ms cadence and has this exact v1.1.1 key order:
+Each line is emitted at the requested 100 ms cadence and has this exact v1.1.3 key order:
 
 ```text
 @TELEM id=<1-5> online=<0|1> proto=<n> fw=<string> mode=<MODE> cmd=<MODE> flags=0x<4HEX> sg90=<deg> mcp=<deg> pip=<deg> pwma=<signed-per-mille> pwmb=<signed-per-mille> txn=<0-255> rssi=<dBm> per=<percent> age=<ms>
@@ -102,7 +105,7 @@ Each line is emitted at the requested 100 ms cadence and has this exact v1.1.1 k
 Example:
 
 ```text
-@TELEM id=1 online=1 proto=1 fw=v1.1.1 mode=PID cmd=PID flags=0x000F sg90=45.00 mcp=30.00 pip=60.00 pwma=100 pwmb=-80 txn=42 rssi=-60 per=0.0 age=20
+@TELEM id=1 online=1 proto=1 fw=v1.1.3 mode=PID cmd=PID flags=0x000F sg90=45.00 mcp=30.00 pip=60.00 pwma=100 pwmb=-80 txn=42 rssi=-60 per=0.0 age=20
 ```
 
 Fields:
@@ -116,7 +119,7 @@ Fields:
 | `mode` | `IDLE`, `CALIB`, `RAW`, `PID`, `OTA`, `FAILSAFE`, `?` | actual/running node mode |
 | `cmd` | same mode names | hub-command mode snapshot |
 | `flags` | 16-bit hex | status bitmask; see below |
-| `sg90` | degrees | slew-limited SG90 command, not measured feedback |
+| `sg90` | degrees | neutral-relative, slew-limited SG90 command, not measured feedback |
 | `mcp` | degrees | axis-A/calibrated MCP angle |
 | `pip` | degrees | axis-B/calibrated PIP angle |
 | `pwma` | signed integer -1000..1000 | command actually driven to axis A |
@@ -155,6 +158,11 @@ Fields:
 `FLAG_FAILSAFE` means failsafe active or latched. The hub must send a fresh `MODE <id> IDLE` (or
 `STOP <id>`) before PID, RAW, or calibration requests are accepted again.
 
+Sending that command is not proof that the latch is gone. A client treats `FAILSAFE` as cleared only
+when newer node telemetry shows it. Studio's `IDLE` confirmation requires, per node, a `@TELEM` whose
+node data is newer than the send (arrival time minus `age`), with `mode=IDLE`, no `FLAG_FAILSAFE`, and
+`cmd` not equal to `PID`, `RAW` or `CALIB`. Arming the host never clears a node `FAILSAFE`.
+
 ### `@CAL`
 
 Event response lines use:
@@ -168,7 +176,7 @@ Examples:
 ```text
 @CAL id=1 axis=A cmd=ENTER status=CAL_OK code=0 mask=0 point=0 plane=0 bx=10.000 by=-2.000 bz=5.000 deg=0.00
 @CAL id=1 axis=A cmd=STREAM status=CAL_OK code=0 mask=3 point=0 plane=0 bx=10.000 by=-2.000 bz=5.000 deg=30.00
-@CAL id=1 axis=A cmd=CAP status=CAL_OK code=0 mask=3 point=1 plane=0 bx=11.000 by=-1.000 bz=4.000 deg=45.00
+@CAL id=1 axis=A cmd=CAP status=CAL_OK code=0 mask=3 point=1 plane=0 bx=11.000 by=-1.000 bz=4.000 deg=30.00
 @CAL id=1 axis=A cmd=EXIT status=CAL_OK code=0 mask=15 point=0 plane=0 bx=10.000 by=-2.000 bz=5.000 deg=45.00
 ```
 
@@ -191,8 +199,13 @@ For `ERR_BAD_STATE`, the hub additionally prints exactly:
 ERR: node F<id> refused CAL (failsafe latch set): send MODE <id> IDLE or STOP <id>, then retry
 ```
 
-The `mask` bit `i` is set when calibration slot `i` is captured. Slot indexes are `0=0°`, `1=45°`,
-`2=90°`, `3=115°`. `plane` is `0=XY`, `1=YZ`, or `2=XZ`.
+The `mask` bit `i` is set when calibration slot `i` is captured. `point` is the slot index `0..3`, and
+its angle depends on the axis. `plane` is `0=XY`, `1=YZ`, or `2=XZ`.
+
+| Axis | `point=0` | `point=1` | `point=2` | `point=3` |
+|---|---:|---:|---:|---:|
+| `A` (MCP) | 0° | 30° | 60° | 90° |
+| `B` (PIP) | 0° | 45° | 90° | 115° |
 
 ### `@TUNE`
 
@@ -219,7 +232,7 @@ transaction acknowledgement arrived before the hub deadline.
 Exact status/banner templates:
 
 ```text
---- HUB v1.1.1 (proto 1) | CH <1-13> | uptime <seconds>s ---
+--- HUB v1.1.3 (proto 1) | CH <1-13> | uptime <seconds>s ---
 [F<id>] <ONLINE|OFFLINE> | <fw Pn|P0> ...
 --------------------------------------------------------------
 ```
@@ -265,7 +278,7 @@ ERR: usage POS <1-5> <sg90_deg> <mcp_deg> <pip_deg> [max_pwm 0-1000]
 ERR: usage RAW <1-5> <pwmA> <pwmB>  (-1000..1000, needs MODE RAW)
 ERR: usage STOP [1-5|ALL]
 ERR: bad arguments for <TUNE-CMD> (type HELP)
-ERR: usage CAL ENTER <id> <A|B> | EXIT <id> | JOG <id> <A|B> <pwm> | NUDGE <id> <A|B> <pwm> <ms> | CAP <id> <A|B> <0|45|90|115> | SAVE <id> <A|B>
+ERR: usage CAL ...   (match this prefix only; the full v1.1.3 text is not verified here)
 ERR: usage STATUS
 ERR: usage DASH ON|OFF
 ERR: usage TELEM <1-5|ALL|OFF>
@@ -359,6 +372,8 @@ POS <1-5> <sg90_deg> <mcp_deg> <pip_deg> [max_pwm 0-1000]
 
 - Exactly 4 or 5 tokens after tokenization.
 - `sg90_deg`, `mcp_deg`, and `pip_deg` are parsed as finite `float`.
+- Ranges: `sg90_deg` `-25..90` (neutral-relative), `mcp_deg` `0..90`, `pip_deg` `0..115`. Out-of-range
+  angles are rejected, never clamped. Studio additionally applies the active profile's joint limits.
 - Optional final `max_pwm` is integer `0..1000`.
 - This command sets target/setpoint state; it does not activate PID by itself. Send `MODE <id> PID`
   afterward.
@@ -372,6 +387,7 @@ RAW <1-5> <pwmA> <pwmB>
 - Exactly 3 tokens after the command.
 - Both PWM values are signed integers `-1000..1000` per-mille.
 - Activation is `MODE <id> RAW`.
+- `RAW <id> 0 0` sets the N20 A/B PWM to 0 only. It does not change the SG90 target.
 
 ### Tune subcommands
 
@@ -382,7 +398,7 @@ and report through `@TUNE`.
 |---|---|---|
 | `PID` | `PID <1-5> <A\|B> <kp> <ki> <kd>` | exactly 6 tokens; each `kp/ki/kd` finite, node range 0..1000 |
 | `PWM` | `PWM <1-5> <A\|B> <min> <max>` | exactly 5 tokens; finite; `0 <= min <= max <= 1000` |
-| `LIM` | `LIM <1-5> <A\|B> <min_deg> <max_deg>` | finite; `0 <= min < max <= 115` |
+| `LIM` | `LIM <1-5> <A\|B> <min_deg> <max_deg>` | finite; `0 <= min < max <= 90` (A) or `115` (B) |
 | `STALL` | `STALL <1-5> <A\|B> <pwm> <ms>` | `pwm=0..1000`, `ms=20..5000` |
 | `DIR` | `DIR <1-5> <A\|B> <motor_sign> <sensor_sign>` | finite, both values must be +1 or -1 |
 | `SGZERO` | `SGZERO <1-5> <deg>` | finite `-45.0..45.0` degrees |
@@ -405,11 +421,22 @@ Invalid argument or queue-admission failure prints `ERR: bad arguments for <CMD>
 | `CAL EXIT` | `CAL EXIT <1-5>` | exactly 3 tokens |
 | `CAL JOG` | `CAL JOG <1-5> <A\|B> <pwm>` | exactly 5; PWM integer `-450..450` |
 | `CAL NUDGE` | `CAL NUDGE <1-5> <A\|B> <pwm> <ms>` | exactly 6; PWM `-450..450` but not zero; ms `1..1000` at CLI, node clamps to 15..120 ms |
-| `CAL CAP` | `CAL CAP <1-5> <A\|B> <0\|45\|90\|115>` | exactly 5; only the four exact angle values |
+| `CAL CAP` | `CAL CAP <1-5> <A\|B> <deg>` | exactly 5; A: `0\|30\|60\|90`, B: `0\|45\|90\|115` |
 | `CAL SAVE` | `CAL SAVE <1-5> <A\|B>` | exactly 4 tokens |
 
 Non-JOG calibration commands are retransmitted four times at 30 ms intervals. `CAL JOG` is sent once
 per GUI stream tick and is not a repeating/txn one-shot.
+
+#### Calibration permissions (Studio host policy)
+
+| Call | Connected + local | `ARMED` | While `DISARMED` | In `observe_only` |
+|---|---|---|---|---|
+| `CAL EXIT` | required | not required | allowed (cleanup of JOG/NUDGE/`MODE_CALIB`) | blocked |
+| `CAL ENTER`, `CAL CAP`, `CAL SAVE` | required | required | blocked | blocked |
+| `CAL NUDGE`, `CAL JOG` | required | required | blocked | blocked |
+
+`NUDGE` and `JOG` move motors, so the UI additionally gates them behind Motion Unlock, a ready node and
+`MODE_CALIB`. A `CAL ENTER`, `NUDGE`, `CAP` or `SAVE` still queued in the host is dropped on disarm.
 
 ### `SGZERO`
 
@@ -488,7 +515,29 @@ HELP
 
 Both are accepted. `HELP`/`?` has no arguments.
 
-## 5. Concurrency, Timing & Safety State Machine (`v1.1.1`)
+### Studio Raw CLI passthrough
+
+Studio's raw line input is an allowlist: `HELP`, `?`, `STATUS` and `TELEM <1-5|ALL|OFF>`. In
+`observe_only`, `TELEM OFF` is also blocked. The admin verbs above plus `SCAN`, `REBOOT`, `SETWIFI`,
+`SETID` and `SETCH` are refused; `STOP`, `MODE`, `POS`, `RAW`, `CAL` and every tune command must go
+through their structured APIs; everything else (including `DASH`) is refused. Letter case and extra
+whitespace do not bypass these checks.
+
+### `DISARM`, `IDLE` and `STOP`
+
+| Action | Sent to nodes | What confirms it |
+|---|---|---|
+| Host `DISARM` | nothing (blocks host input and pose streaming only) | not a physical stop |
+| `MODE <id\|ALL> IDLE` | the `MODE` command | per-node newer `@TELEM` (see `FAILSAFE` above) |
+| `STOP [<id\|ALL>]` | priority STOP | `@TUNE ... cmd=STOP result=ACK` from every expected node |
+
+### Sub `v1.1.3` hardware note: `TB6612FNG STBY`
+
+`STBY` is driven by node GPIO `D3/GPIO4` with an external 10 kΩ pulldown. It is a non-wire hardware
+safety layer: no packet, CLI command, telemetry field or Studio control exists for it. When low, the
+H-bridge outputs are Hi-Z (motors coast). It is not an active brake.
+
+## 5. Concurrency, Timing & Safety State Machine (`v1.1.3`)
 
 ### Heartbeat, telemetry, and freshness
 
@@ -582,8 +631,8 @@ The pending SGZERO/SAVE state is cleared or abandoned on:
 
 ### Soft limits
 
-- PID target and clamp range are `0..115` degrees.
-- `LIM` is accepted only if `0 <= lim_min < lim_max <= 115`.
+- PID target and clamp range are `0..90` degrees on axis A (MCP) and `0..115` degrees on axis B (PIP).
+- `LIM` is accepted only if `0 <= lim_min < lim_max <=` that axis maximum.
 - PID limits are clamped individually against the calibrated observable range. If NVS limits lie
   outside the range, they are corrected in RAM on load.
 - Before output, a target outside `lim_min..lim_max` is clamped. At an endpoint, outward drive is
@@ -602,3 +651,6 @@ The contract is grounded in:
 - `docs/v1.1_control_calibration.md`
 
 No file in `robot_hand_3f` was modified while this document was generated.
+
+The `v1.1.3` updates (versions, per-axis LUT angles, angle bounds, `STBY` note) come from the Studio
+Stage 4-A specification. They have not been re-checked against `v1.1.3` firmware source or hardware.

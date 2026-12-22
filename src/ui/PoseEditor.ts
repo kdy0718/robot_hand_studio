@@ -93,7 +93,7 @@ export class PoseEditor {
       );
     });
     this.presetSel.addEventListener('change', () => {
-      if (!h.applyPreset(this.presetSel.value)) h.say('Preset not applied (E-STOP latched or observe-only)', true);
+      if (!h.applyPreset(this.presetSel.value)) h.say('Preset not applied (E-STOP, observe-only, DISARMED or no controllable finger)', true);
     });
     this.speed.addEventListener('change', () => {
       const raw = this.speed.value.trim();
@@ -122,7 +122,7 @@ export class PoseEditor {
     this.applyCustomBtn.addEventListener('click', () => {
       const t = h.getCustom(this.customSel.value);
       if (!t) return h.say('No saved pose selected', true);
-      if (!h.applyTargets(t)) h.say('Pose not applied (E-STOP latched or observe-only)', true);
+      if (!h.applyTargets(t)) h.say('Pose not applied (E-STOP, observe-only, DISARMED or no controllable finger)', true);
     });
     this.exportBtn.addEventListener('click', () => {
       const n = this.nameInput.value.trim() || this.customSel.value || 'pose';
