@@ -639,6 +639,7 @@ describe('E. DISARM, E-STOP and CAL permissions', () => {
     await arb.connect();
     t.emit(telem(1));
     const stop = arb.emergencyStop('ALL');
+    await vi.advanceTimersByTimeAsync(0); // let the STOP write settle, or ARM is BUSY for that reason alone
     t.emit('@TUNE id=2 cmd=STOP txn=1 result=REJECTED');
     t.emit('@TUNE id=1 cmd=STOP txn=2 result=ACK');
     expect(await stop).toMatchObject({ confirmed: false, outcome: 'REJECTED' });
