@@ -852,13 +852,5 @@ describe('static architecture scans (node:fs)', () => {
     expect(bar).toMatch(/this\.estop\.disabled = false/);
     expect(bar).not.toMatch(/this\.estop\.disabled = (?!false)/);
   });
-
-  it('Stage 4 placeholders stay free of calibration, graph and CLI implementations', () => {
-    for (const f of ['Calibration.ts', 'RealtimeGraph.ts', 'RawCLI.ts']) {
-      const code = stripComments(read(join(SRC, 'ui', f)));
-      expect(code).not.toMatch(/uplot|sendRaw|calEnter|calNudge|startJog|sgzero/i);
-      expect(code).not.toMatch(/hardwareSession|arbiter|transport/i);
-    }
-  });
 });
 

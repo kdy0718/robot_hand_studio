@@ -29,8 +29,11 @@ import { DEFAULT_BAUD_RATE } from '../transport/webSerial';
 import { describeArbiterError, describeStopResult, runArbiterAction, type ActionResult } from './safeAction';
 import { computeGates, computeNodeGate, STALE_TELEM_MS, type NodeGate } from './uiGating';
 import { findDescriptor } from './transportRegistry';
+import { ConsoleBuffer, type ConsoleLine } from './cliModel';
+import { tapTransport } from './consoleTap';
 
-export type { ArmState, ControlAuthority, StopResult };
+export { MAX_CONSOLE_LINES } from './cliModel';
+export type { ArmState, ControlAuthority, StopResult, ConsoleLine };
 
 export type IdleReason = 'confirmed' | 'timeout' | 'offline' | 'stale' | 'failsafe_still_active' | 'mode_mismatch';
 export type NodeIdleStatus = { nodeId: NodeId; confirmed: boolean; reason: IdleReason };
@@ -115,6 +118,9 @@ export class HardwareSession {
   /** Cancels a multi-axis CLRSTALL. Separate from seqGen so another finger's mode entry cannot abort it. */
   private stallCancelGen = 0;
   private readonly idleWaitWakers = new Set<() => void>();
+  /** Bounded display copy of the line traffic. It survives transport changes and never feeds back into any state. */
+  private readonly consoleBuffer = new ConsoleBuffer();
+  private readonly consoleListeners = new Set<(line: ConsoleLine) => void>();
 
   constructor(options: SessionOptions = {}) {
     this.now = options.now ?? defaultNow;
@@ -222,6 +228,44 @@ export class HardwareSession {
     return this.store.subscribeEvents(cb);
   }
 
+  // ---- read-only facade for Tabs 3 / 4 --------------------------------------------------------------
+
+  /** Configured profile nodes plus any node that has reported. */
+  getNodeIds(): readonly NodeId[] {
+    return [...new Set<NodeId>([...this.nodeIds, ...this.store.ids()])].sort((a, b) => a - b);
+  }
+
+  /** A snapshot: changing it (or later telemetry) never affects the other. */
+  getNode(id: NodeId): NodeState | undefined {
+    const n = this.store.get(id);
+    return n ? { ...n, statusFlags: { ...n.statusFlags }, extras: { ...n.extras } } : undefined;
+  }
+
+  getConsoleLines(): readonly ConsoleLine[] {
+    return this.consoleBuffer.all();
+  }
+
+  subscribeConsole(cb: (line: ConsoleLine) => void): () => void {
+    this.consoleListeners.add(cb);
+    return () => this.consoleListeners.delete(cb);
+  }
+
+  /** Clears the display ring only: the node store and the connection are untouched. */
+  clearConsole(): void {
+    this.consoleBuffer.clear();
+  }
+
+  private recordLine(dir: 'rx' | 'tx', text: string): void {
+    const line = this.consoleBuffer.add(dir, text, Date.now());
+    for (const cb of [...this.consoleListeners]) {
+      try {
+        cb(line);
+      } catch {
+        /* a console listener must never break a safety path */
+      }
+    }
+  }
+
   /** Rebuilds transport + arbiter. Refused while connected. Returns an error text or null. */
   configure(kind: TransportKind, nodeIds: number[], baudRate: number = this.baud): string | null {
     if (this.connected || this.connBusy) return 'disconnect before changing transport or profile';
@@ -234,7 +278,9 @@ export class HardwareSession {
     this.baud = baudRate;
     this.nodeIds = [...nodeIds];
     const transport = d.create({ nodeIds: [...nodeIds], baudRate, mockOptions: this.mockOptions });
-    const arbiter = new CommandArbiter(transport, { store: this.store, canSendMotion: (id) => this.canControlNode(id) });
+    // The arbiter's own line subscription feeds the console through the tap: there is no second RX subscription.
+    const tapped = tapTransport(transport, (dir, text) => this.recordLine(dir, text));
+    const arbiter = new CommandArbiter(tapped, { store: this.store, canSendMotion: (id) => this.canControlNode(id) });
     this.transport = transport;
     this.arbiter = arbiter;
     // A new arbiter defaults to 'local': re-apply the stored authority before anything connects.
@@ -310,6 +356,7 @@ export class HardwareSession {
     }
     this.teardown();
     this.listeners.clear();
+    this.consoleListeners.clear();
   }
   // ---- actions: every arbiter call is `try { await ... } catch` inside runArbiterAction -------------
 

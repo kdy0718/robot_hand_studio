@@ -10,7 +10,7 @@ import { PoseEngine } from './core/poseEngine';
 import { loadProfileByPath, type HandProfile, type PoseTarget, type PoseTargets } from './core/profileSchema';
 import { HandViewer } from './viewer/handViewer';
 import type { LinkStatusInput } from './viewer/statusColors';
-import { AppShell } from './ui/AppShell';
+import { AppShell, type TabId } from './ui/AppShell';
 import { Calibration } from './ui/Calibration';
 import { ControlTable } from './ui/ControlTable';
 import { EstopBar } from './ui/EstopBar';
@@ -193,6 +193,8 @@ async function main(): Promise<void> {
       streamer.clear();
       if (viewerMode === 'twin') viewer.setProfile(loaded);
       table.setProfile(loaded);
+      calibration.setProfile(loaded);
+      realtimeGraph.setProfile(loaded);
       poseEditor.refreshLists();
       estopBar.refresh();
       say(`${loaded.name} | ${loaded.fingers.length} fingers | clearance ${loaded.moduleClearanceMm} mm`);
@@ -260,12 +262,13 @@ async function main(): Promise<void> {
     say,
   });
 
-  // ---- Tabs 3 / 4: clean Stage 4 placeholders --------------------------------------------------------
-  new Calibration().render(shell.panels.calibration);
-  const graphHost = el('div', 'section');
-  shell.panels.graph.appendChild(graphHost);
-  new RealtimeGraph().render(graphHost);
-  new RawCLI().render(graphHost);
+  // ---- Tabs 3 / 4: they receive only the HardwareSession facade ------------------------------------
+  const calibration = new Calibration(shell.panels.calibration, session);
+  const graphSection = el('div', 'section');
+  const cliSection = el('div', 'section');
+  shell.panels.graph.append(graphSection, cliSection);
+  const realtimeGraph = new RealtimeGraph(graphSection, session);
+  const rawCli = new RawCLI(cliSection, session);
 
   // ---- single viewer: scene mode switch --------------------------------------------------------------
   let sinceSampleMs = 0; // declared before enterMode so a tab switch can reset the sample clock
@@ -284,7 +287,11 @@ async function main(): Promise<void> {
       viewer.setGhostTarget(destination);
     }
   };
+  let currentTab: TabId = shell.getTab();
   shell.onTab((t) => {
+    if (currentTab === 'calibration' && t !== 'calibration') calibration.onHide(); // stops a jog, relocks motion
+    currentTab = t;
+    realtimeGraph.setActive(t === 'graph');
     const mode = t === 'layout' ? 'layout' : 'twin';
     if (mode !== viewerMode) enterMode(mode);
   });
@@ -329,6 +336,8 @@ async function main(): Promise<void> {
   if (cfgErr) say(cfgErr, true);
   session.setProfileLimits(profile.fingers);
   table.setProfile(profile);
+  calibration.setProfile(profile);
+  realtimeGraph.setProfile(profile);
   viewer.setProfile(profile);
   for (const f of profile.fingers) interpolator.snapTo(f.nodeId, { sg90: 0, mcp: 0, pip: 0 });
   viewer.setGhostTarget(destination);
@@ -382,6 +391,10 @@ async function main(): Promise<void> {
         syncBlockedNodes(); // also outside the twin tab, so a fault seen from Layout Lab still drops old destinations
         table.update(nowMs);
         estopBar.refresh();
+        const tab = shell.getTab();
+        if (tab === 'calibration') calibration.update(nowMs);
+        if (tab === 'graph') realtimeGraph.update(); // catches its own errors: a chart fault must not E-STOP
+        rawCli.update(); // likewise
       }
       viewer.renderFrame(nowMs);
       rafId = requestAnimationFrame(frame);
@@ -407,7 +420,11 @@ async function main(): Promise<void> {
     unsubNodes();
     estopBar.dispose();
     lab.dispose();
+    realtimeGraph.dispose();
+    rawCli.dispose();
     session.dispose();
+    // After the session: a jog release still being written must not block the final STOP on Web Serial.
+    calibration.dispose();
   };
   window.addEventListener('pagehide', cleanup, { once: true });
 }

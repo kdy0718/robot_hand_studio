@@ -411,3 +411,96 @@ table.cmp td:first-child {
   text-align: left;
 }
 
+/* ---- Stage 4-B: Calibration & Tune, Realtime Graph, Raw CLI ---- */
+
+.panel > .card {
+  margin-bottom: 8px;
+}
+
+.hint.warn {
+  color: var(--amber);
+}
+
+.status:empty {
+  display: none;
+}
+
+.unlock {
+  margin: 6px 0;
+  color: var(--amber);
+}
+
+button.jog {
+  min-width: 64px;
+  touch-action: none;
+  user-select: none;
+}
+
+.chart {
+  width: 100%;
+  min-height: 260px;
+  background: var(--bg);
+}
+
+/* uPlot's own stylesheet loads after this one, hence the extra specificity. Axis and grid colours are drawn on
+   canvas and set in RealtimeGraph.ts. */
+.panel .chart .u-legend {
+  color: var(--text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The series checkboxes are the only visibility control: a legend click would desynchronise them. */
+.panel .chart .u-legend .u-series th {
+  pointer-events: none;
+}
+
+.panel .chart .u-cursor-x,
+.panel .chart .u-cursor-y {
+  border-color: var(--text-dim);
+}
+
+.panel .chart .u-select {
+  background: rgba(224, 224, 224, 0.08);
+}
+
+.console {
+  height: 260px;
+  overflow: auto;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--bg);
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 11px;
+}
+
+.console .line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.console .line.tx {
+  color: var(--amber);
+}
+
+.console .line.err {
+  color: var(--crimson);
+}
+
+.cli-input {
+  flex: 1 1 auto;
+  font-family: Consolas, 'Courier New', monospace;
+}
+
+.confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 6px;
+  border: 1px solid var(--amber);
+  color: var(--amber);
+}
+
