@@ -15,7 +15,7 @@ import {
 } from '../protocol/types';
 import type { IdleResult, SessionEvent } from './hardwareSession';
 import type { ActionResult } from './safeAction';
-import { canCalExit, computeGates, type NodeGate } from './uiGating';
+import { canCalExit, computeGates, STALE_TELEM_MS, type NodeGate } from './uiGating';
 
 export const NUDGE_MS = [15, 30, 60, 100, 120] as const;
 export const DEFAULT_PWM = 150;
@@ -170,7 +170,8 @@ export class CalibrationController {
   private readonly entries = new Map<string, CalEntry>();
   /** The axis each node proved (ENTER CAL_OK) to be calibrating; `atMs` dates that proof. */
   private readonly active = new Map<NodeId, { axis: CalAxis; atMs: number }>();
-  private readonly entering = new Map<NodeId, CalAxis>();
+  /** The one uncancelled CAL ENTER request per node; `token` is the seqToken it was made under. */
+  private readonly entering = new Map<NodeId, { axis: CalAxis; token: number }>();
   private readonly ranges = new Map<NodeId, Record<CalAxis, AngleRange>>();
   private status: Partial<Record<Channel, StatusText>> = {};
   private readonly sgStatus = new Map<NodeId, StatusText>();
@@ -235,7 +236,12 @@ export class CalibrationController {
   cancelMotion(reason: CancelReason): void {
     this.seqToken++;
     this.jogGen++;
-    const release = reason !== 'estop' && (this.jogActive || this.jogPending || this.port.isJogging());
+    this.entering.clear();
+    const release =
+      reason !== 'estop' &&
+      !this.port.estopped &&
+      this.port.connected &&
+      (this.jogActive || this.jogPending || this.port.isJogging());
     this.jogActive = false;
     if (reason !== 'release') this.motionUnlock = false;
     if (reason === 'estop' || reason === 'disconnect') this.deactivateAll();
@@ -301,6 +307,7 @@ export class CalibrationController {
   }
 
   private deactivate(id: NodeId): void {
+    this.entering.delete(id);
     this.active.delete(id);
     this.resetMasks(id);
   }
@@ -317,7 +324,13 @@ export class CalibrationController {
       if (a && (!ev.line.online || (ev.atMs - ev.line.age >= a.atMs && ev.line.mode !== 'CALIB'))) {
         this.deactivate(ev.nodeId);
       }
-      if (ev.nodeId === this.nodeId) this.tick(ev.atMs);
+      if (ev.nodeId === this.nodeId) {
+        // The frame that ends a silence looks fresh to tick(): judge the gap it closed first.
+        if ((this.motionUnlock || this.jogActive || this.jogPending) && (ev.state.dtMs ?? 0) > STALE_TELEM_MS) {
+          this.cancelMotion('unsafe');
+        }
+        this.tick(ev.atMs);
+      }
     }
   }
 
@@ -327,17 +340,25 @@ export class CalibrationController {
     entry.lastCal = line;
     entry.lastCalSeq = seq;
     const ok = line.status === 'CAL_OK';
-    if (ok && line.cmd === 'ENTER') {
+    if (line.cmd === 'ENTER') {
       const wanted = this.entering.get(id);
-      if (wanted !== undefined && wanted !== line.axis) return; // late reply for the other axis
+      if (!ok) {
+        if (wanted?.axis === line.axis) this.entering.delete(id);
+        return;
+      }
+      // Unsolicited, other-axis and cancelled replies never prove anything.
+      if (!wanted || wanted.axis !== line.axis || wanted.token !== this.seqToken || !this.live()) return;
+      this.entering.delete(id);
       this.resetMasks(id);
       this.active.set(id, { axis: line.axis, atMs });
       entry.savedOk = false;
+      return;
     }
     if (ok && line.cmd === 'EXIT') return this.deactivate(id);
     // The hub keeps one mask per node: it belongs to this axis only while this axis is the proven one.
     if (this.active.get(id)?.axis !== line.axis) return;
     entry.mask = line.mask & FULL_MASK;
+    if (ok && line.cmd === 'CAP') entry.savedOk = false;
     if (ok && line.cmd === 'SAVE') entry.savedOk = true;
   }
 
@@ -397,6 +418,11 @@ export class CalibrationController {
     this.onChange();
   }
 
+  /** Replaces a still-shown waiting text; a banner cleared by a node / axis switch stays clear. */
+  private interrupted(channel: Channel, waiting: string, what: string): void {
+    if (this.status[channel]?.text === waiting) this.say(channel, `${what}: interrupted, result ignored`, 'warn');
+  }
+
   /** Runs one port call; a result that arrives after cancelMotion() is not shown. */
   private async run<T>(
     channel: Channel,
@@ -410,10 +436,7 @@ export class CalibrationController {
     this.say(channel, waiting);
     try {
       const r = await call();
-      if (token !== this.seqToken) {
-        if (this.status[channel]?.text === waiting) this.say(channel, `${what}: interrupted, result ignored`, 'warn');
-        return;
-      }
+      if (token !== this.seqToken) return this.interrupted(channel, waiting, what);
       if (!r.ok) return this.say(channel, `${what} refused (${r.code}): ${r.message}`, 'error');
       const s = describe(r.value);
       this.say(channel, s.text, s.level);
@@ -453,15 +476,21 @@ export class CalibrationController {
     this.motionUnlock = false;
     this.deactivate(id);
     this.entry(id, axis).savedOk = false;
-    this.entering.set(id, axis);
+    const req = { axis, token: this.seqToken };
+    this.entering.set(id, req);
+    let confirmed = false;
     try {
       const what = `CAL ENTER F${id} ${axis}`;
       await this.run('cal', what, () => this.port.calEnter(id, axis), (o) => {
+        confirmed = o.ok && o.status === 'CAL_OK';
         const s = this.calText(what)(o);
         return o.ok ? s : { text: `${s.text}. ${AXIS_SWITCH_HINT}.`, level: s.level };
       });
     } finally {
-      if (this.entering.get(id) === axis) this.entering.delete(id);
+      // A confirmed request whose @CAL line has not been seen yet stays open for it.
+      if (this.entering.get(id) === req && (!confirmed || this.active.get(id)?.axis === axis)) {
+        this.entering.delete(id);
+      }
     }
   }
 
@@ -502,7 +531,8 @@ export class CalibrationController {
     try {
       const r = await this.port.startJog(id, axis, pwm);
       if (gen !== this.jogGen) {
-        void this.port.stopJog(); // released or cancelled meanwhile: never revive
+        // Released or cancelled meanwhile: never revive. Under E-STOP or without a link nothing may be written.
+        if ((r.ok || this.port.isJogging()) && !this.port.estopped && this.port.connected) void this.port.stopJog();
         return;
       }
       if (!r.ok) {
@@ -535,15 +565,16 @@ export class CalibrationController {
 
   /** DIR from the calibration section: only while the node reports CALIB. */
   async applyDir(motorSign: 1 | -1, sensorSign: 1 | -1): Promise<void> {
-    if (this.view().can.dirInCalib) await this.tune('DIR', [motorSign, sensorSign]);
+    if (this.view().can.dirInCalib) await this.tune('DIR', [motorSign, sensorSign], 'cal');
   }
 
-  async tune(kind: TuneKind, values: readonly number[]): Promise<void> {
+  async tune(kind: TuneKind, values: readonly number[], channel: Channel = 'tune'): Promise<void> {
     const id = this.nodeId;
     const axis = this.axis;
-    if (id === null || !this.view().can.tune) return;
+    const allowed = channel === 'cal' ? this.view().can.dirInCalib : this.view().can.tune;
+    if (id === null || !allowed) return;
     const why = validateTune(kind, values, this.rangeFor(axis));
-    if (why) return this.say('tune', `${kind}: ${why}`, 'error');
+    if (why) return this.say(channel, `${kind}: ${why}`, 'error');
     const [a, b, c] = values;
     const p = this.port;
     const calls: Record<TuneKind, () => Promise<ActionResult<TuneOutcome>>> = {
@@ -554,7 +585,7 @@ export class CalibrationController {
       DIR: () => p.dir(id, axis, a as 1 | -1, b as 1 | -1),
     };
     const what = `${kind} F${id} ${axis}`;
-    await this.run('tune', what, calls[kind], this.tuneText(what));
+    await this.run(channel, what, calls[kind], this.tuneText(what));
   }
 
   async saveTune(): Promise<void> {
@@ -594,18 +625,38 @@ export class CalibrationController {
       const g = this.port.getNodeGate(id);
       return this.say('tune', g.stall && g.mode !== 'IDLE' ? 'Switch node to IDLE first' : 'CLR STALL unavailable', 'warn');
     }
-    const ok = await this.port.clearStall(id);
-    this.say('tune', `CLR STALL F${id}: ${ok ? 'ACK' : 'not confirmed'}`, ok ? 'info' : 'error');
+    const token = this.seqToken;
+    const waiting = `CLR STALL F${id}: waiting...`;
+    this.pending++;
+    this.say('tune', waiting);
+    try {
+      const ok = await this.port.clearStall(id);
+      if (token !== this.seqToken) return this.interrupted('tune', waiting, `CLR STALL F${id}`);
+      this.say('tune', `CLR STALL F${id}: ${ok ? 'ACK' : 'not confirmed'}`, ok ? 'info' : 'error');
+    } finally {
+      this.pending--;
+      this.onChange();
+    }
   }
 
   async idle(): Promise<void> {
     const id = this.nodeId;
     if (id === null || !this.view().can.idle) return;
     this.cancelMotion('idle');
-    this.say('idle', `IDLE F${id}: sending...`);
-    const r = await this.port.idle(id);
-    if (!r.sent) this.say('idle', `IDLE F${id}: not sent`, 'error');
-    else if (r.confirmed) this.say('idle', `IDLE F${id}: sent and confirmed`);
-    else this.say('idle', `IDLE F${id}: sent, NOT confirmed (${r.nodes[id]?.reason ?? 'unknown'})`, 'warn');
+    this.deactivate(id); // CALIB must be proven again: the node is leaving it
+    const token = this.seqToken;
+    const waiting = `IDLE F${id}: sending...`;
+    this.pending++;
+    this.say('idle', waiting);
+    try {
+      const r = await this.port.idle(id);
+      if (token !== this.seqToken) return this.interrupted('idle', waiting, `IDLE F${id}`);
+      if (!r.sent) this.say('idle', `IDLE F${id}: not sent`, 'error');
+      else if (r.confirmed) this.say('idle', `IDLE F${id}: sent and confirmed`);
+      else this.say('idle', `IDLE F${id}: sent, NOT confirmed (${r.nodes[id]?.reason ?? 'unknown'})`, 'warn');
+    } finally {
+      this.pending--;
+      this.onChange();
+    }
   }
 }

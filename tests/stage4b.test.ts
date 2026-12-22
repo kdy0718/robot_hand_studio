@@ -736,6 +736,194 @@ describe('calibration against the mock hub', () => {
   });
 });
 
+// ---- audit remediation (plan v1.0.0_s4b e0a5b83) -----------------------------------------------------
+
+describe('s4b remediation: E-STOP, disconnect and dispose', () => {
+  it.each(['estop', 'disconnect'] as const)('GEM-01: writes no jog release when %s lands during startJog()', async (what) => {
+    const r = rig();
+    await r.enter('A');
+    r.ctrl.setMotionUnlock(true);
+    const d = deferred<typeof okVoid>();
+    r.port.startJog.mockImplementationOnce(() => d.promise);
+    const p = r.ctrl.beginJog(150);
+    if (what === 'estop') {
+      r.state.estopped = true;
+      r.ctrl.onSessionEvent({ type: 'estop', confirmed: false, phase: 'pending' });
+    } else {
+      r.state.connected = false;
+      r.ctrl.onSessionEvent({ type: 'state' });
+    }
+    r.ctrl.cancelMotion('escape'); // the same Escape keydown also reaches the Calibration view
+    d.resolve(okVoid);
+    await p;
+    expect(r.port.stopJog).not.toHaveBeenCalled();
+  });
+
+  it('GEM-02: dispose() during a jog writes STOP and no jog release', async () => {
+    const r = await sessionRig();
+    const ctrl = new CalibrationController(r.s);
+    r.s.subscribe((e) => ctrl.onSessionEvent(e));
+    r.s.subscribeNodeEvents((ev) => ctrl.onNodeEvent(ev));
+    ctrl.selectNode(1);
+    const entered = ctrl.enter();
+    await r.pump(200);
+    await entered;
+    expect(ctrl.setMotionUnlock(true)).toBe(true);
+    const jog = ctrl.beginJog(150);
+    await r.pump(200);
+    await jog;
+    expect(r.s.isJogging()).toBe(true);
+    const before = r.mock.hostLines.length;
+    r.s.dispose();
+    ctrl.cancelMotion('dispose');
+    await r.pump(300);
+    const after = r.mock.hostLines.slice(before);
+    expect(after).toContain('STOP');
+    expect(after).not.toContain('CAL JOG 1 A 0');
+  });
+});
+
+describe('s4b remediation: calibration controller', () => {
+  async function inCalib() {
+    const r = rig();
+    await r.enter('A');
+    return r;
+  }
+  const idleOk = { sent: true, confirmed: true, nodes: {} };
+  type Idle = Awaited<ReturnType<CalibrationPort['idle']>>;
+
+  it('GEM-04: Apply DIR reports in the calibration section, Send DIR in the tune section', async () => {
+    const r = await inCalib();
+    await r.ctrl.applyDir(-1, 1);
+    expect(r.view().status.cal?.text).toBe('DIR F1 A: ACK');
+    expect(r.view().status.tune).toBeUndefined();
+    await r.ctrl.tune('DIR', [-1, 1]);
+    expect(r.view().status.tune?.text).toBe('DIR F1 A: ACK');
+  });
+
+  it('GEM-05: a new CAP clears the saved mark', async () => {
+    const r = await inCalib();
+    r.push(cal(1, 'A', 'SAVE', 15));
+    expect(r.view().entry.savedOk).toBe(true);
+    r.push(cal(1, 'A', 'CAP', 15));
+    expect(r.view().entry.savedOk).toBe(false);
+  });
+
+  it('CDX-03: a pending IDLE drops the CALIB proof and blocks motion', async () => {
+    const r = await inCalib();
+    r.ctrl.setMotionUnlock(true);
+    const d = deferred<Idle>();
+    r.port.idle.mockImplementationOnce(() => d.promise as ReturnType<typeof r.port.idle>);
+    const p = r.ctrl.idle();
+    r.node(); // telemetry still says CALIB
+    expect(r.view()).toMatchObject({
+      activeAxis: null,
+      motionUnlock: false,
+      busy: true,
+      can: { unlock: false, enter: false, motion: false, idle: true },
+    });
+    d.resolve(idleOk);
+    await p;
+    expect(r.view()).toMatchObject({ busy: false, status: { idle: { text: 'IDLE F1: sent and confirmed' } } });
+  });
+
+  it('GEM-06: late IDLE and CLR STALL results do not reach another node', async () => {
+    const r = rig();
+    const idle = deferred<Idle>();
+    r.port.idle.mockImplementationOnce(() => idle.promise as ReturnType<typeof r.port.idle>);
+    const a = r.ctrl.idle();
+    r.ctrl.selectNode(2);
+    idle.resolve(idleOk);
+    await a;
+    expect(r.view().status).toEqual({});
+
+    r.ctrl.selectNode(1);
+    r.node({ mode: 'IDLE', flags: '0x001F' });
+    const clear = deferred<boolean>();
+    r.port.clearStall.mockImplementationOnce(() => clear.promise);
+    const b = r.ctrl.clearStall();
+    r.ctrl.selectNode(2);
+    clear.resolve(true);
+    await b;
+    expect(r.view()).toMatchObject({ busy: false, status: {} });
+  });
+
+  it('GEM-06: a same-node cancel replaces the waiting text', async () => {
+    const r = rig();
+    const d = deferred<Idle>();
+    r.port.idle.mockImplementationOnce(() => d.promise as ReturnType<typeof r.port.idle>);
+    const p = r.ctrl.idle();
+    r.ctrl.cancelMotion('hide');
+    d.resolve(idleOk);
+    await p;
+    expect(r.view().status.idle?.text).toBe('IDLE F1: interrupted, result ignored');
+  });
+
+  it('CDX-02: the frame that ends a telemetry gap relocks motion without a tick()', async () => {
+    const r = await inCalib();
+    expect(r.ctrl.setMotionUnlock(true)).toBe(true);
+    r.push(telem(1, { mode: 'CALIB', cmd: 'CALIB' })); // control: a normal interval keeps the unlock
+    expect(r.view().motionUnlock).toBe(true);
+    const ev = eventFeed().push(telem(1, { mode: 'CALIB' }));
+    r.ctrl.onNodeEvent({ ...ev, state: { ...ev.state, dtMs: 501 } } as NodeStoreEvent);
+    expect(r.view().motionUnlock).toBe(false);
+  });
+
+  it('CDX-05: an unsolicited ENTER reply proves nothing', () => {
+    const r = rig();
+    r.node();
+    r.push(cal(1, 'A', 'ENTER', 0));
+    expect(r.view().activeAxis).toBeNull();
+  });
+
+  it.each(['estop', 'hide'] as const)('CDX-05: an ENTER reply after cancelMotion(%s) proves nothing', async (reason) => {
+    const r = rig();
+    r.node();
+    const d = deferred<typeof okCal>();
+    r.port.calEnter.mockImplementationOnce(() => d.promise);
+    const p = r.ctrl.enter();
+    r.ctrl.cancelMotion(reason);
+    r.push(cal(1, 'A', 'ENTER', 0));
+    d.resolve(okCal);
+    await p;
+    expect(r.view().activeAxis).toBeNull();
+  });
+});
+
+describe('s4b remediation: stall, graph snapshot and console records', () => {
+  it.each([
+    ['goes stale', null],
+    ['leaves IDLE', telem(1, { mode: 'PID', flags: '0x003F' })],
+  ])('CDX-04: does not send CLRSTALL B when the node %s', async (_name, line) => {
+    const r = await sessionRig();
+    r.s.store.ingest(parseLine(telem(1, { flags: '0x003F' })));
+    const send = vi.spyOn(r.s, 'clrstall').mockImplementation(async () => {
+      if (line === null) r.clock.now += 1000;
+      else r.s.store.ingest(parseLine(line));
+      return okTune;
+    });
+    expect(await r.s.clearStall(1)).toBe(false);
+    expect(send.mock.calls).toEqual([[1, 'A']]);
+  });
+
+  it('CDX-08: a snapshot keeps its window after the live ring evicts it', () => {
+    const { push } = eventFeed();
+    const g = new GraphBuffer(3);
+    for (let i = 0; i < 3; i++) g.ingest(push(telem(1, { mcp: i })));
+    const frozen = g.snapshot();
+    const held = frozen.window(1, 'telem', 10);
+    for (let i = 0; i < 10; i++) g.ingest(push(telem(1, { mcp: 50 })));
+    expect(frozen.window(1, 'telem', 10)).toEqual(held);
+    expect(held).toHaveLength(3);
+  });
+
+  it('CDX-09: console records are frozen', () => {
+    const b = new ConsoleBuffer();
+    expect(Object.isFrozen(b.add('tx', 'STATUS', 0))).toBe(true);
+    expect(b.all().every((l) => Object.isFrozen(l))).toBe(true);
+  });
+});
+
 // ---- 5. architecture hygiene -------------------------------------------------------------------------
 
 describe('Stage 4-B static scans', () => {

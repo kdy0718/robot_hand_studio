@@ -137,9 +137,8 @@ export class RawCLI {
     const check = classifyCommand(text, this.session.authority);
     this.confirmBar.hidden = true;
     if (!check.ok) {
-      // Admin lines may carry credentials: never kept in history and removed from the field.
+      // Admin lines may carry credentials: removed from the field; rejected input is never kept in history.
       if (check.reason === 'admin') this.input.value = '';
-      else if (check.reason !== 'multiline') this.history.push(text.trim());
       this.say(REJECTION_TEXT[check.reason], true);
       return;
     }

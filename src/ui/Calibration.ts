@@ -62,6 +62,7 @@ export class Calibration {
   private readonly axisSel = el('select');
   private readonly pwmInput = numInput(1, MAX_CAL_PWM, 1, 'PWM magnitude');
   private jogPointer: number | null = null;
+  private jogPointerType: string | null = null;
   private jogKey: string | null = null;
   private renderQueued = false;
   private disposed = false;
@@ -244,6 +245,7 @@ export class Calibration {
       // A safety cancel can disable a held button, whose release event may then never arrive: drop the press lock.
       if (!v.jogActive) {
         this.jogPointer = null;
+        this.jogPointerType = null;
         this.jogKey = null;
       }
       // A held button must stay enabled, otherwise its release events are not delivered.
@@ -338,6 +340,7 @@ export class Calibration {
       // Touch pointers are captured implicitly, which would suppress pointerleave.
       if (b.hasPointerCapture(e.pointerId)) b.releasePointerCapture(e.pointerId);
       this.jogPointer = e.pointerId;
+      this.jogPointerType = e.pointerType;
       begin();
     });
     b.addEventListener('pointerleave', (e) => {
@@ -363,6 +366,7 @@ export class Calibration {
 
   private endJog(): void {
     this.jogPointer = null;
+    this.jogPointerType = null;
     this.jogKey = null;
     this.ctrl.cancelMotion('release');
   }
@@ -373,11 +377,20 @@ export class Calibration {
     };
     const drop = (reason: 'blur' | 'hidden' | 'escape'): void => {
       this.jogPointer = null;
+      this.jogPointerType = null;
       this.jogKey = null;
       this.ctrl.cancelMotion(reason);
     };
     this.listen(window, 'pointerup', pointerEnd);
     this.listen(window, 'pointercancel', pointerEnd);
+    // Chorded mouse: releasing the primary button while another stays down fires no pointerup.
+    this.listen(window, 'mouseup', (e) => {
+      if (this.jogPointer !== null && this.jogPointerType === 'mouse' && (e as MouseEvent).button === 0) this.endJog();
+    });
+    this.listen(window, 'pointermove', (e) => {
+      const pe = e as PointerEvent;
+      if (pe.pointerId === this.jogPointer && pe.pointerType === 'mouse' && (pe.buttons & 1) === 0) this.endJog();
+    });
     this.listen(window, 'blur', () => drop('blur'));
     this.listen(document, 'visibilitychange', () => {
       if (document.visibilityState === 'hidden') drop('hidden');
@@ -418,6 +431,7 @@ export class Calibration {
 
   onHide(): void {
     this.jogPointer = null;
+    this.jogPointerType = null;
     this.jogKey = null;
     this.ctrl.cancelMotion('hide');
   }

@@ -6,11 +6,11 @@ export const MAX_CONSOLE_LINES = 500;
 export const MAX_HISTORY = 50;
 
 export interface ConsoleLine {
-  seq: number;
-  atMs: number;
-  dir: 'rx' | 'tx';
-  text: string;
-  isTelem: boolean;
+  readonly seq: number;
+  readonly atMs: number;
+  readonly dir: 'rx' | 'tx';
+  readonly text: string;
+  readonly isTelem: boolean;
 }
 
 /** Continuous streams and their echoes: evicted before anything a user would want to read. */
@@ -23,7 +23,7 @@ export class ConsoleBuffer {
   constructor(private readonly maxLines: number = MAX_CONSOLE_LINES) {}
 
   add(dir: 'rx' | 'tx', text: string, atMs: number): ConsoleLine {
-    const line: ConsoleLine = { seq: ++this.seq, atMs, dir, text, isTelem: text.startsWith('@TELEM') };
+    const line: ConsoleLine = Object.freeze({ seq: ++this.seq, atMs, dir, text, isTelem: text.startsWith('@TELEM') });
     this.lines.push(line);
     if (this.lines.length > this.maxLines) {
       // Never the line just added: otherwise a buffer full of replies could not take a new telemetry frame at all.

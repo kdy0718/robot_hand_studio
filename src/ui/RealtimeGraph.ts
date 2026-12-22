@@ -26,8 +26,10 @@ export class RealtimeGraph {
   private plot: uPlot | null = null;
   private plotStream: GraphStream | null = null;
   private active = false;
-  /** Latest event seq shown while paused; null = live. */
-  private pausedSeq: number | null = null;
+  /** Frozen copy of the samples shown while paused; null = live. */
+  private pausedBuffer: GraphBuffer | null = null;
+  private wasConnected: boolean;
+  private readonly unsubSession: () => void;
   private dataDirty = true;
   private viewDirty = true;
 
@@ -52,13 +54,17 @@ export class RealtimeGraph {
       this.invalidate();
     });
     this.pauseBtn.addEventListener('click', () => {
-      this.pausedSeq = this.pausedSeq === null ? this.buffer.latestSeq() : null;
-      this.pauseBtn.textContent = this.pausedSeq === null ? 'Pause View' : 'Resume';
-      this.pauseBtn.setAttribute('aria-pressed', String(this.pausedSeq !== null));
+      this.pausedBuffer = this.pausedBuffer === null ? this.buffer.snapshot() : null;
+      const paused = this.pausedBuffer !== null;
+      this.pauseBtn.textContent = paused ? 'Resume' : 'Pause View';
+      this.pauseBtn.setAttribute('aria-pressed', String(paused));
       this.invalidate();
     });
     clear.addEventListener('click', () => {
-      this.buffer.clear(this.nodeId(), this.stream());
+      const id = this.nodeId();
+      const stream = this.stream();
+      this.buffer.clear(id, stream);
+      this.pausedBuffer?.clear(id, stream);
       this.invalidate();
     });
     csv.addEventListener('click', () => {
@@ -77,6 +83,16 @@ export class RealtimeGraph {
     this.unsub = session.subscribeNodeEvents((ev) => {
       if (this.buffer.ingest(ev)) this.dataDirty = true;
     });
+    // A new link starts a new recording. A dropped link keeps it, for inspection and CSV export.
+    this.wasConnected = session.connected;
+    this.unsubSession = session.subscribe(() => {
+      const connected = this.session.connected;
+      if (!this.wasConnected && connected) {
+        this.resetData();
+        this.update();
+      }
+      this.wasConnected = connected;
+    });
     this.resizeObserver = new ResizeObserver(() => this.onResize());
     this.resizeObserver.observe(this.chartHost);
   }
@@ -92,6 +108,16 @@ export class RealtimeGraph {
   private invalidate(): void {
     this.viewDirty = true;
     this.update();
+  }
+
+  /** Discards every sample and leaves pause: node ids are reused across profiles and links. */
+  private resetData(): void {
+    this.buffer.clear();
+    this.pausedBuffer = null;
+    this.pauseBtn.textContent = 'Pause View';
+    this.pauseBtn.setAttribute('aria-pressed', 'false');
+    this.dataDirty = true;
+    this.viewDirty = true;
   }
 
   private buildToggles(): void {
@@ -170,6 +196,7 @@ export class RealtimeGraph {
     const nodes = profile.fingers.length
       ? profile.fingers.map((f) => ({ id: f.nodeId, label: `${f.label} (F${f.nodeId})` }))
       : this.session.getNodeIds().map((id) => ({ id, label: `F${id}` }));
+    this.resetData();
     this.nodeSel.textContent = '';
     for (const n of nodes) this.nodeSel.add(new Option(n.label, String(n.id)));
     this.invalidate();
@@ -177,10 +204,7 @@ export class RealtimeGraph {
 
   setActive(visible: boolean): void {
     this.active = visible;
-    if (!visible) return;
-    // While paused the chart keeps what it shows: redrawing could lose samples the ring has since evicted.
-    if (this.pausedSeq === null) this.invalidate();
-    else this.update();
+    if (visible) this.invalidate(); // safe while paused: the frozen copy never loses samples
   }
 
   update(): void {
@@ -200,18 +224,20 @@ export class RealtimeGraph {
       this.createPlot(stream, width);
       this.viewDirty = true;
     }
-    if (!this.viewDirty && (this.pausedSeq !== null || !this.dataDirty)) return;
-    const samples = this.buffer.window(this.nodeId(), stream, Number(this.windowSel.value), this.pausedSeq ?? Infinity);
+    if (!this.viewDirty && (this.pausedBuffer !== null || !this.dataDirty)) return;
+    const source = this.pausedBuffer ?? this.buffer;
+    const samples = source.window(this.nodeId(), stream, Number(this.windowSel.value));
     this.plot?.setData(toPlotData(stream, samples) as unknown as uPlot.AlignedData);
     this.note.textContent =
       samples.length > 0 ? '' : stream === 'cal' ? 'No samples: @CAL arrives only while the node is in CALIB.' : 'No samples yet.';
     this.viewDirty = false;
-    this.dataDirty = false;
+    if (this.pausedBuffer === null) this.dataDirty = false;
   }
 
   dispose(): void {
     this.active = false;
     this.unsub();
+    this.unsubSession();
     this.resizeObserver.disconnect();
     this.destroyPlot();
   }

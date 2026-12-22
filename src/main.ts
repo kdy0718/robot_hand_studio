@@ -427,6 +427,10 @@ async function main(): Promise<void> {
     calibration.dispose();
   };
   window.addEventListener('pagehide', cleanup, { once: true });
+  // A page restored from the back/forward cache is already disposed: reload into a clean, disarmed studio.
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted && cleanedUp) window.location.reload();
+  });
 }
 
 main().catch((err: unknown) => {

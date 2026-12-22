@@ -350,14 +350,18 @@ export class HardwareSession {
 
   /** Releases the link. With local authority a best-effort STOP is written first; it is never awaited or confirmed. */
   dispose(): void {
+    // Latch and detach first: the STOP below disarms synchronously, and no subscriber may answer it with a jog release.
+    this.latched = true;
+    this.listeners.clear();
+    this.consoleListeners.clear();
+    for (const u of this.unsubs.splice(0)) u();
     if (this.connected && this.authority === 'local' && this.arbiter) {
       const arb = this.arbiter;
       void runArbiterAction(() => arb.emergencyStop('ALL'));
     }
     this.teardown();
-    this.listeners.clear();
-    this.consoleListeners.clear();
   }
+
   // ---- actions: every arbiter call is `try { await ... } catch` inside runArbiterAction -------------
 
   /** Runs one arbiter call and reports a failure (OBSERVE_ONLY, DISARMED, NOT_CONNECTED, ...) in the status line. */
@@ -760,18 +764,14 @@ export class HardwareSession {
 
   private readonly clearingStalls = new Set<NodeId>();
 
-  canClearStall(id: NodeId, nowMs: number = this.now()): boolean {
+  private stallClearReady(id: NodeId, nowMs: number = this.now()): boolean {
     const g = this.getNodeGate(id, nowMs);
+    return this.connected && this.authority === 'local' && g.online && g.fresh && g.stall && g.mode === 'IDLE';
+  }
+
+  canClearStall(id: NodeId, nowMs: number = this.now()): boolean {
     // IDLE only: clearing a stall on a node still in PID would resume motion toward its retained setpoint.
-    return (
-      this.connected &&
-      this.authority === 'local' &&
-      g.online &&
-      g.fresh &&
-      g.stall &&
-      g.mode === 'IDLE' &&
-      !this.clearingStalls.has(id)
-    );
+    return this.stallClearReady(id, nowMs) && !this.clearingStalls.has(id);
   }
 
   /** CLRSTALL for the stalled axes only, A then B; each needs its ACK before the next is sent. */
@@ -785,19 +785,28 @@ export class HardwareSession {
     if (n.statusFlags.STALL_B) axes.push('B');
     const gen = this.stallCancelGen;
     this.clearingStalls.add(id);
+    const cleared: CalAxis[] = [];
     try {
       for (const axis of axes) {
         if (gen !== this.stallCancelGen || !this.connected || this.authority !== 'local') {
           return this.refuse(`CLR STALL F${id}`, 'interrupted: remaining axis not sent');
         }
+        // Telemetry may have moved on while the previous axis awaited its ACK: re-check before every send.
+        const cur = this.store.get(id);
+        const g = this.getNodeGate(id);
+        if (!cur || !g.online || !g.fresh || g.mode !== 'IDLE') {
+          return this.refuse(`CLR STALL F${id}`, 'requires local authority and a fresh, stalled node in IDLE');
+        }
+        if (!(axis === 'A' ? cur.statusFlags.STALL_A : cur.statusFlags.STALL_B)) continue;
         const r = await this.clrstall(id, axis);
         if (!r.ok) return false;
         if (!r.value.confirmed) return this.refuse(`CLR STALL F${id} ${axis}`, `not confirmed (${r.value.result})`);
+        cleared.push(axis);
       }
     } finally {
       this.clearingStalls.delete(id);
     }
-    this.say(`CLR STALL F${id}: ACK for axis ${axes.join(', ')}`);
+    this.say(`CLR STALL F${id}: ACK for axis ${(cleared.length > 0 ? cleared : axes).join(', ')}`);
     return true;
   }
 

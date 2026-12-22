@@ -57,6 +57,15 @@ export class GraphBuffer {
     return true;
   }
 
+  /** A detached copy: later ingestion (and its eviction) never changes what a paused view holds. */
+  snapshot(): GraphBuffer {
+    const copy = new GraphBuffer(this.maxSamples);
+    copy.originMs = this.originMs;
+    for (const [k, v] of this.lastSeq) copy.lastSeq.set(k, v);
+    for (const [k, ring] of this.rings) copy.rings.set(k, [...ring]);
+    return copy;
+  }
+
   samples(nodeId: NodeId, stream: GraphStream): readonly GraphSample[] {
     return this.rings.get(`${nodeId}:${stream}`) ?? [];
   }
