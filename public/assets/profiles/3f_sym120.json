@@ -5,27 +5,95 @@
   "name": "3-Finger 120-degree Symmetric Gripper",
   "handType": "symmetric_120",
   "moduleClearanceMm": 22,
-  "wrist": { "offsetMm": [0, 0, 0], "rpyDeg": [0, 0, 0], "dof": 0 },
+  "wrist": {
+    "offsetMm": [
+      0,
+      0,
+      0
+    ],
+    "rpyDeg": [
+      0,
+      0,
+      0
+    ],
+    "dof": 0
+  },
   "palm": {
+    "fallbackDimensionsMm": [
+      96,
+      96,
+      30
+    ],
     "mesh": "meshes/3f_sym120/palm.stl",
-    "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0],
-    "fallbackDimensionsMm": [96, 96, 30]
+    "meshAlignXyzRpy": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
   },
   "fingers": [
     {
       "nodeId": 1,
       "label": "Finger 1 (0 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [42, 0, 30], "rpyDeg": [0, 0, -90] },
+      "basePose": {
+        "offsetMm": [
+          42,
+          0,
+          30
+        ],
+        "rpyDeg": [
+          -20,
+          0,
+          -90
+        ]
+      },
       "joints": {
-        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
-        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
+        "sg90": {
+          "axis": "y",
+          "sign": 1,
+          "minDeg": -20,
+          "maxDeg": 20,
+          "offsetFromBaseMm": [
+            0,
+            0,
+            0
+          ]
+        },
+        "mcp": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 90,
+          "offsetFromPrevMm": [
+            0,
+            0,
+            44.5424
+          ],
+          "lengthMm": 44
+        },
+        "pip": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 115,
+          "lengthMm": 26
+        },
         "dip": {
           "axis": "x",
           "sign": 1,
           "lengthMm": 23.1457,
-          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "coupling": {
+            "type": "four_bar",
+            "aMm": 26,
+            "r3Mm": 7,
+            "r4Mm": 7,
+            "q3ZeroDeg": 70,
+            "q4ZeroDeg": 30
+          }
         }
       }
     },
@@ -33,16 +101,61 @@
       "nodeId": 2,
       "label": "Finger 2 (120 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [-21, 36.373067, 30], "rpyDeg": [0, 0, 30] },
+      "basePose": {
+        "offsetMm": [
+          -21,
+          36.373067,
+          30
+        ],
+        "rpyDeg": [
+          -20,
+          0,
+          30
+        ]
+      },
       "joints": {
-        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
-        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
+        "sg90": {
+          "axis": "y",
+          "sign": 1,
+          "minDeg": -20,
+          "maxDeg": 20,
+          "offsetFromBaseMm": [
+            0,
+            0,
+            0
+          ]
+        },
+        "mcp": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 90,
+          "offsetFromPrevMm": [
+            0,
+            0,
+            44.5424
+          ],
+          "lengthMm": 44
+        },
+        "pip": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 115,
+          "lengthMm": 26
+        },
         "dip": {
           "axis": "x",
           "sign": 1,
           "lengthMm": 23.1457,
-          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "coupling": {
+            "type": "four_bar",
+            "aMm": 26,
+            "r3Mm": 7,
+            "r4Mm": 7,
+            "q3ZeroDeg": 70,
+            "q4ZeroDeg": 30
+          }
         }
       }
     },
@@ -50,41 +163,228 @@
       "nodeId": 3,
       "label": "Finger 3 (240 deg)",
       "role": "finger",
-      "basePose": { "offsetMm": [-21, -36.373067, 30], "rpyDeg": [0, 0, 150] },
+      "basePose": {
+        "offsetMm": [
+          -21,
+          -36.373067,
+          30
+        ],
+        "rpyDeg": [
+          -20,
+          0,
+          150
+        ]
+      },
       "joints": {
-        "sg90": { "axis": "y", "sign": 1, "minDeg": -20, "maxDeg": 20, "offsetFromBaseMm": [0, 0, 0] },
-        "mcp": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 90, "offsetFromPrevMm": [0, 0, 44.5424], "lengthMm": 44 },
-        "pip": { "axis": "x", "sign": 1, "minDeg": 0, "maxDeg": 115, "lengthMm": 26 },
+        "sg90": {
+          "axis": "y",
+          "sign": 1,
+          "minDeg": -20,
+          "maxDeg": 20,
+          "offsetFromBaseMm": [
+            0,
+            0,
+            0
+          ]
+        },
+        "mcp": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 90,
+          "offsetFromPrevMm": [
+            0,
+            0,
+            44.5424
+          ],
+          "lengthMm": 44
+        },
+        "pip": {
+          "axis": "x",
+          "sign": 1,
+          "minDeg": 0,
+          "maxDeg": 115,
+          "lengthMm": 26
+        },
         "dip": {
           "axis": "x",
           "sign": 1,
           "lengthMm": 23.1457,
-          "coupling": { "type": "four_bar", "aMm": 26, "r3Mm": 7, "r4Mm": 7, "q3ZeroDeg": 70, "q4ZeroDeg": 30 }
+          "coupling": {
+            "type": "four_bar",
+            "aMm": 26,
+            "r3Mm": 7,
+            "r4Mm": 7,
+            "q3ZeroDeg": 70,
+            "q4ZeroDeg": 30
+          }
         }
       }
     }
   ],
   "visuals": {
-    "palm": { "mesh": "meshes/3f_sym120/palm.stl", "meshAlignXyzRpy": [0, 0, 0, 0, 0, 0] },
     "fingers": {
       "1": {
-        "sg90": { "mesh": "meshes/3f_sym120/f1_sg90.stl", "fallbackRadiusMm": 7 },
-        "proximal": { "mesh": "meshes/3f_sym120/f1_proximal.stl", "fallbackRadiusMm": 5 },
-        "middle": { "mesh": "meshes/3f_sym120/f1_middle.stl", "fallbackRadiusMm": 4.5 },
-        "distal": { "mesh": "meshes/3f_sym120/f1_distal.stl", "fallbackRadiusMm": 4 }
+        "sg90": {
+          "mesh": "meshes/common/base.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 7
+        },
+        "proximal": {
+          "mesh": "meshes/common/first.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 5
+        },
+        "middle": {
+          "mesh": "meshes/common/middle.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4.5
+        },
+        "distal": {
+          "mesh": "meshes/common/end.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4
+        }
       },
       "2": {
-        "sg90": { "mesh": "meshes/3f_sym120/f2_sg90.stl", "fallbackRadiusMm": 7 },
-        "proximal": { "mesh": "meshes/3f_sym120/f2_proximal.stl", "fallbackRadiusMm": 5 },
-        "middle": { "mesh": "meshes/3f_sym120/f2_middle.stl", "fallbackRadiusMm": 4.5 },
-        "distal": { "mesh": "meshes/3f_sym120/f2_distal.stl", "fallbackRadiusMm": 4 }
+        "sg90": {
+          "mesh": "meshes/common/base.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 7
+        },
+        "proximal": {
+          "mesh": "meshes/common/first.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 5
+        },
+        "middle": {
+          "mesh": "meshes/common/middle.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4.5
+        },
+        "distal": {
+          "mesh": "meshes/common/end.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4
+        }
       },
       "3": {
-        "sg90": { "mesh": "meshes/3f_sym120/f3_sg90.stl", "fallbackRadiusMm": 7 },
-        "proximal": { "mesh": "meshes/3f_sym120/f3_proximal.stl", "fallbackRadiusMm": 5 },
-        "middle": { "mesh": "meshes/3f_sym120/f3_middle.stl", "fallbackRadiusMm": 4.5 },
-        "distal": { "mesh": "meshes/3f_sym120/f3_distal.stl", "fallbackRadiusMm": 4 }
+        "sg90": {
+          "mesh": "meshes/common/base.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 7
+        },
+        "proximal": {
+          "mesh": "meshes/common/first.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 5
+        },
+        "middle": {
+          "mesh": "meshes/common/middle.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4.5
+        },
+        "distal": {
+          "mesh": "meshes/common/end.stl",
+          "meshAlignXyzRpy": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            180
+          ],
+          "fallbackRadiusMm": 4
+        }
       }
+    },
+    "palm": {
+      "mesh": "meshes/3f_sym120/palm.stl",
+      "meshAlignXyzRpy": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
     }
   },
   "presets": [
@@ -92,27 +392,63 @@
       "id": "open",
       "name": "Open",
       "targets": {
-        "1": { "sg90": 0, "mcp": 0, "pip": 0 },
-        "2": { "sg90": 0, "mcp": 0, "pip": 0 },
-        "3": { "sg90": 0, "mcp": 0, "pip": 0 }
+        "1": {
+          "sg90": 0,
+          "mcp": 0,
+          "pip": 0
+        },
+        "2": {
+          "sg90": 0,
+          "mcp": 0,
+          "pip": 0
+        },
+        "3": {
+          "sg90": 0,
+          "mcp": 0,
+          "pip": 0
+        }
       }
     },
     {
       "id": "concentric_grip",
       "name": "Concentric Grip",
       "targets": {
-        "1": { "sg90": 0, "mcp": 55, "pip": 50 },
-        "2": { "sg90": 0, "mcp": 55, "pip": 50 },
-        "3": { "sg90": 0, "mcp": 55, "pip": 50 }
+        "1": {
+          "sg90": 0,
+          "mcp": 55,
+          "pip": 50
+        },
+        "2": {
+          "sg90": 0,
+          "mcp": 55,
+          "pip": 50
+        },
+        "3": {
+          "sg90": 0,
+          "mcp": 55,
+          "pip": 50
+        }
       }
     },
     {
       "id": "parallel_pinch",
       "name": "Parallel Pinch",
       "targets": {
-        "1": { "sg90": 0, "mcp": 0, "pip": 0 },
-        "2": { "sg90": 0, "mcp": 70, "pip": 60 },
-        "3": { "sg90": 0, "mcp": 70, "pip": 60 }
+        "1": {
+          "sg90": 0,
+          "mcp": 0,
+          "pip": 0
+        },
+        "2": {
+          "sg90": 0,
+          "mcp": 70,
+          "pip": 60
+        },
+        "3": {
+          "sg90": 0,
+          "mcp": 70,
+          "pip": 60
+        }
       }
     }
   ]

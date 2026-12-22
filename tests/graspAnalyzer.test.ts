@@ -93,8 +93,8 @@ describe('analyzeWorkspaceAndOpposability', () => {
 
   it('J is dimensionless: scaling every length (and the voxel) leaves it essentially unchanged', () => {
     const p = loadProfileFile('3f_human');
-    const j1 = analyzeWorkspaceAndOpposability(p, { voxelSizeMm: 6, ...FAST }).opposabilityJ;
-    const j2 = analyzeWorkspaceAndOpposability(scaleProfile(p, 2), { voxelSizeMm: 12, ...FAST }).opposabilityJ;
+    const j1 = analyzeWorkspaceAndOpposability(p, { voxelSizeMm: 6 }).opposabilityJ;
+    const j2 = analyzeWorkspaceAndOpposability(scaleProfile(p, 2), { voxelSizeMm: 12 }).opposabilityJ;
     expect(j1).toBeGreaterThan(0);
     expect(Math.abs(j2 - j1) / j1).toBeLessThan(0.08);
   });
