@@ -332,7 +332,7 @@ CAL JOG는 Arbiter의 `70 ms` refresh를 재사용하며 UI에 별도 `setInterv
 > [!WARNING]
 > `RAW <id> 0 0`(`N20 ZERO`)은 N20 A/B PWM만 `0`으로 만든다. **SG90 target이나 neutral 위치를 설정, 이동, 검증하지 않으므로** neutral 정렬 명령으로 사용하지 않는다.
 
-1. N20 모터 전원을 분리한 상태(`STBY=LOW`)로 시작한다.
+1. N20 모터 전원을 분리한 상태로 시작한다. `STBY`는 firmware가 제어하며 N20 축에 0이 아닌 PWM이 출력되면 HIGH가 되므로, `STBY=LOW`를 전원 분리 대신으로 간주하지 않는다.
 2. SG90이 실제로 구동 중이어야 한다: `FAILSAFE`가 없는 `PID` 또는 `RAW` mode(`SG90 Ready`).
 3. relative target `sg90_deg = 0`을 보낸다. 예: `POS <id> 0 <mcp_deg> <pip_deg>` (Studio에서는 해당 finger의 SG90 값을 `0`으로 설정). 아래가 이때의 물리 neutral이다.
 
